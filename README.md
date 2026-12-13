@@ -102,7 +102,11 @@ be established when both conditions are met:
 Until then, WASM compatibility is best-effort, not a release guarantee.
 Contributions that preserve or improve compatibility without compromising
 native correctness are welcome. An optional library compilation check is
-available via `just wasm-check`.
+available via `just wasm-check` (library, `wasm32-unknown-unknown`).
+
+The [Teloxide Workers experiment](https://github.com/Mar2ianen/teloxide-fork/tree/next/experiments/cloudflare-tokio) executes dptree routes inside
+local workerd, but pins crates.io `dptree 0.5.1`, not this fork. It does not
+establish a Workers release guarantee for this repository.
 
 ## Dispatch semantics
 
