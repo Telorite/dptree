@@ -1,0 +1,7 @@
+{
+  "name": "dptree-workerd-probe",
+  "private": true,
+  "devDependencies": {
+    "workerd": "1.20261110.1"
+  }
+}

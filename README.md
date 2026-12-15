@@ -95,7 +95,11 @@ Compile checks cover two distinct contracts: `wasm32-unknown-unknown`
 allows local, non-`Send` callbacks and futures; `wasm32-unknown-emscripten`
 requires the same `Send`/`Sync` bounds as native targets. The latter is
 needed by the [Teloxide Tokio/Workers fixture](https://github.com/Mar2ianen/teloxide-fork/tree/next/experiments/cloudflare-tokio).
-These checks are not a general Workers deployment guarantee.
+`bash tests/workerd/check.sh` builds the bare-WASM fixture and runs it in
+pinned Workerd. The Worker asserts routing, local-future suspension/resume,
+and restoration of shadowed dependencies after a branch declines. The
+Emscripten Tokio/Workerd runtime is also exercised by the separate Teloxide
+consumer fixture. Neither fixture is a general Workers deployment guarantee.
 
 ## Dispatch semantics
 
