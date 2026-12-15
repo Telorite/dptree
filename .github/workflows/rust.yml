@@ -37,3 +37,16 @@ jobs:
         run: cargo +1.85.0 test --locked --manifest-path compat/edition2015/Cargo.toml
       - name: Test tagged dependency roles on library MSRV
         run: cargo +1.85.0 test --locked --manifest-path compat/edition2015/Cargo.toml --features tagged-dependencies
+
+  wasm-execution-bounds:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c
+        with:
+          toolchain: 1.100.1
+          targets: wasm32-unknown-unknown,wasm32-unknown-emscripten
+      - name: Check both WASM handler contracts without linking
+        run: |
+          cargo check --locked --example execution_bounds --target wasm32-unknown-unknown
+          cargo check --locked --example execution_bounds --target wasm32-unknown-emscripten

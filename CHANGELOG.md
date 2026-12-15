@@ -13,6 +13,10 @@ for reachability/effects and InterestSet. It is not a crates.io release.
 The proof scope does not include arbitrary handlers, the full async
 dispatcher, stack usage, or Workers execution.
 
+Emscripten dispatch uses native-equivalent thread-safety bounds so a
+Tokio worker can own and poll a handler. Bare WASM keeps local callbacks
+and futures.
+
 When upgrading from registry dptree 0.5.1, use the same Git source and
 revision across crate boundaries. See the README for conditional output,
 continuation, composition-budget, and WebAssembly support contracts.

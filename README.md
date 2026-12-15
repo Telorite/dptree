@@ -91,22 +91,11 @@ Native Rust is the primary supported environment of this fork. Existing
 `wasm32` compatibility is retained where practical; we do not intentionally
 break it merely to simplify native code.
 
-WebAssembly is not currently an actively maintained target or a required CI
-gate. Active WASM support, including dedicated CI and regression triage, will
-be established when both conditions are met:
-
-- There are actual downstream consumers who need WASM.
-- A maintainer volunteers to take responsibility for WASM compatibility,
-  testing, and regressions.
-
-Until then, WASM compatibility is best-effort, not a release guarantee.
-Contributions that preserve or improve compatibility without compromising
-native correctness are welcome. An optional library compilation check is
-available via `just wasm-check` (library, `wasm32-unknown-unknown`).
-
-The [Teloxide Workers experiment](https://github.com/Mar2ianen/teloxide-fork/tree/next/experiments/cloudflare-tokio) executes dptree routes inside
-local workerd, but pins crates.io `dptree 0.5.1`, not this fork. It does not
-establish a Workers release guarantee for this repository.
+Compile checks cover two distinct contracts: `wasm32-unknown-unknown`
+allows local, non-`Send` callbacks and futures; `wasm32-unknown-emscripten`
+requires the same `Send`/`Sync` bounds as native targets. The latter is
+needed by the [Teloxide Tokio/Workers fixture](https://github.com/Mar2ianen/teloxide-fork/tree/next/experiments/cloudflare-tokio).
+These checks are not a general Workers deployment guarantee.
 
 ## Dispatch semantics
 
