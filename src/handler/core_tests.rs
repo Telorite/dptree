@@ -356,8 +356,8 @@ crate::cross_test! {
         // same-id values are equal and unordered relative to each other.
         assert!(ta1 == ta2);
         assert!(ta1.cmp(&ta2) == std::cmp::Ordering::Equal);
-        assert!(!(ta1 < ta2));
-        assert!(!(ta1 > ta2));
+        assert!(ta1 >= ta2);
+        assert!(ta1 <= ta2);
     }
 
     fn type_btreeset_not_contains_duplicate_name() {

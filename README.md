@@ -11,15 +11,15 @@ handlers cross crate boundaries.
 
 ## Getting started
 
-The fork's 0.6.0 release candidate requires Rust 1.85+ (edition 2024), has no normal Cargo dependencies, and is not published to crates.io. Pin a reviewed commit from this fork:
+dptree 0.6.0 requires Rust 1.85+ (edition 2024), has no normal Cargo dependencies, and is distributed as Git source, not on crates.io. Use the immutable release tag:
 
 ```toml
 [dependencies]
-dptree = { git = "https://github.com/Mar2ianen/dptree", rev = "d4a6ead4a328e5324fdd6fe3ed82a858b22294c2" }
+dptree = { git = "https://github.com/Telorite/dptree.git", tag = "v0.6.0" }
 # Optional: features = ["tagged-dependencies"]
 ```
 
-This revision is an evaluation baseline, not a stability or verification claim. For local API documentation, run `cargo doc --all-features --no-deps --open` from the revision you use.
+For local API documentation, run `cargo doc --all-features --no-deps --open` from the revision you use.
 
 
 [[`examples/web_server.rs`](examples/web_server.rs)]
@@ -91,22 +91,15 @@ Native Rust is the primary supported environment of this fork. Existing
 `wasm32` compatibility is retained where practical; we do not intentionally
 break it merely to simplify native code.
 
-WebAssembly is not currently an actively maintained target or a required CI
-gate. Active WASM support, including dedicated CI and regression triage, will
-be established when both conditions are met:
-
-- There are actual downstream consumers who need WASM.
-- A maintainer volunteers to take responsibility for WASM compatibility,
-  testing, and regressions.
-
-Until then, WASM compatibility is best-effort, not a release guarantee.
-Contributions that preserve or improve compatibility without compromising
-native correctness are welcome. An optional library compilation check is
-available via `just wasm-check` (library, `wasm32-unknown-unknown`).
-
-The [Teloxide Workers experiment](https://github.com/Mar2ianen/teloxide-fork/tree/next/experiments/cloudflare-tokio) executes dptree routes inside
-local workerd, but pins crates.io `dptree 0.5.1`, not this fork. It does not
-establish a Workers release guarantee for this repository.
+Compile checks cover two distinct contracts: `wasm32-unknown-unknown`
+allows local, non-`Send` callbacks and futures; `wasm32-unknown-emscripten`
+requires the same `Send`/`Sync` bounds as native targets. The latter is
+needed by the [Teloxide Tokio/Workers fixture](https://github.com/Mar2ianen/teloxide-fork/tree/next/experiments/cloudflare-tokio).
+`bash tests/workerd/check.sh` builds the bare-WASM fixture and runs it in
+pinned Workerd. The Worker asserts routing, local-future suspension/resume,
+and restoration of shadowed dependencies after a branch declines. The
+Emscripten Tokio/Workerd runtime is also exercised by the separate Teloxide
+consumer fixture. Neither fixture is a general Workers deployment guarantee.
 
 ## Dispatch semantics
 

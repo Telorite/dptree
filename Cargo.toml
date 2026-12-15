@@ -1,13 +1,13 @@
 [package]
 name = "dptree"
-version = "0.6.0-rc.2"
+version = "0.6.0"
 publish = false
 authors = ["p0lunin <dmytro.polunin@gmail.com>", "hirrolot <hirrolot@gmail.com>"]
 edition = "2024"
 rust-version = "1.85"
 description = "An asynchronous event dispatch mechanism for Rust"
-repository = "https://github.com/Mar2ianen/dptree"
-documentation = "https://github.com/Mar2ianen/dptree#readme"
+repository = "https://github.com/Telorite/dptree"
+documentation = "https://github.com/Telorite/dptree#readme"
 readme = "README.md"
 categories = ["asynchronous", "rust-patterns"]
 license = "MIT"

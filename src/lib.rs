@@ -11,7 +11,7 @@
 //! value type. [`Handler::with_poll_context`] provides poll-scoped instrumentation
 //! without selecting an executor or telemetry backend.
 //!
-//! [[`examples/web_server.rs`](https://github.com/Mar2ianen/dptree/blob/release/v0.6.0-rc.2/examples/web_server.rs)]
+//! [[`examples/web_server.rs`](https://github.com/Telorite/dptree/blob/v0.6.0/examples/web_server.rs)]
 //! ```rust
 //! use dptree::prelude::*;
 //!
@@ -63,7 +63,7 @@
 //! }
 //! ```
 //!
-//! For a high-level overview, please see [`README.md`](https://github.com/Mar2ianen/dptree/blob/release/v0.6.0-rc.2/README.md).
+//! For a high-level overview, please see [`README.md`](https://github.com/Telorite/dptree/blob/v0.6.0/README.md).
 //!
 //! [chain (tree) of responsibility]: https://en.wikipedia.org/wiki/Chain-of-responsibility_pattern
 

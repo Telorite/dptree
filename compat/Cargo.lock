@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "dptree"
-version = "0.6.0-rc.2"
+version = "0.6.0"
 
 [[package]]
 name = "dptree"
@@ -129,7 +129,7 @@ name = "dptree-compat"
 version = "0.0.0"
 dependencies = [
  "dptree 0.5.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "dptree 0.6.0-rc.2",
+ "dptree 0.6.0",
  "futures",
  "proptest",
 ]
