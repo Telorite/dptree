@@ -118,7 +118,7 @@ mod tests {
                 .dispatch(deps![])
                 .await;
 
-            let ControlFlow::Continue(env) = result else { panic!("expected Continue") };
+            let ControlFlow::Continue(env) = result;
             assert!(env.try_get::<i32>().is_none());
         }
     }

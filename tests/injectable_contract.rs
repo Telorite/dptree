@@ -17,7 +17,7 @@ where F: Injectable<Vec<u8>, Args> {
 #[test]
 fn sync_and_async_injection_all_supported_arities() {
     let env = deps![Slot::<0>(10), Slot::<1>(11), Slot::<2>(12), Slot::<3>(13), Slot::<4>(14), Slot::<5>(15), Slot::<6>(16), Slot::<7>(17), Slot::<8>(18), Slot::<9>(19), Slot::<10>(20), Slot::<11>(21)];
-    check(Asyncify(|| vec![]), &env, &[], &[]);
+    check(Asyncify(Vec::new), &env, &[], &[]);
     check(|| async move { vec![] }, &env, &[], &[]);
     check(Asyncify(|a0: Slot<0>| vec![a0.0]), &env, &[10], &[Type::of::<Slot<0>>()]);
     check(|a0: Slot<0>| async move { vec![a0.0] }, &env, &[10], &[Type::of::<Slot<0>>()]);
@@ -147,7 +147,7 @@ fn builtin_injection_clones_value_without_temporary_arc() {
     let count = Arc::new(AtomicUsize::new(0));
     let env = deps![Probe { owner: Arc::clone(&owner), count_seen: Arc::clone(&count) }];
     let held = env.get::<Probe>();
-    owner.set(Arc::downgrade(&held)).ok().expect("initial weak reference");
+    owner.set(Arc::downgrade(&held)).expect("initial weak reference");
     drop(held);
 
     let synchronous = Asyncify(|_: Probe| ());

@@ -11,15 +11,15 @@ handlers cross crate boundaries.
 
 ## Getting started
 
-The fork's 0.6.0 release candidate requires Rust 1.85+ (edition 2024), has no normal Cargo dependencies, and is not published to crates.io. Pin a reviewed commit from this fork:
+dptree 0.6.0 requires Rust 1.85+ (edition 2024), has no normal Cargo dependencies, and is distributed as Git source, not on crates.io. Use the immutable release tag:
 
 ```toml
 [dependencies]
-dptree = { git = "https://github.com/Mar2ianen/dptree", rev = "d4a6ead4a328e5324fdd6fe3ed82a858b22294c2" }
+dptree = { git = "https://github.com/Telorite/dptree.git", tag = "v0.6.0" }
 # Optional: features = ["tagged-dependencies"]
 ```
 
-This revision is an evaluation baseline, not a stability or verification claim. For local API documentation, run `cargo doc --all-features --no-deps --open` from the revision you use.
+For local API documentation, run `cargo doc --all-features --no-deps --open` from the revision you use.
 
 
 [[`examples/web_server.rs`](examples/web_server.rs)]

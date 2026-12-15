@@ -5,11 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.6.0-rc.2 — GitHub prerelease (prepared, unpublished)
+## 0.6.0 — GitHub source release
 
-Candidate built on `0.6.0-rc.1` resolving fork issues #4–#8. The maintainer
-performs the actual release (tag, GitHub release, any publication); this
-section is the preparation record.
+The first stable 0.6 release of this fork. It includes the rc.1 and rc.2
+runtime changes below and the subsequent source-linked verification work
+for reachability/effects and InterestSet. It is not a crates.io release.
+The proof scope does not include arbitrary handlers, the full async
+dispatcher, stack usage, or Workers execution.
+
+When upgrading from registry dptree 0.5.1, use the same Git source and
+revision across crate boundaries. See the README for conditional output,
+continuation, composition-budget, and WebAssembly support contracts.
+
+## 0.6.0-rc.2 — GitHub prerelease
+
+The candidate builds on 0.6.0-rc.1 and addresses fork issues #4–#8.
 
 ### Fixed
 
