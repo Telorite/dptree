@@ -10,4 +10,4 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-dptree = { path = "../.." }
+dptree = { package = "telorite-dptree", path = "../.." }
