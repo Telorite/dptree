@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-dptree = { path = ".." }
+dptree = { package = "telorite-dptree", path = ".." }
 futures = { version = "0.3", default-features = false, features = ["executor"] }
 
 [[bin]]

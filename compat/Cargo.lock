@@ -111,7 +111,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "dptree"
+name = "telorite-dptree"
 version = "0.6.0"
 
 [[package]]
@@ -129,7 +129,7 @@ name = "dptree-compat"
 version = "0.0.0"
 dependencies = [
  "dptree 0.5.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "dptree 0.6.0",
+ "telorite-dptree",
  "futures",
  "proptest",
 ]

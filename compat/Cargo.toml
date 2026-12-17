@@ -5,7 +5,7 @@ publish = false
 edition = "2024"
 
 [dev-dependencies]
-dptree-fork = { package = "dptree", path = ".." }
+dptree-fork = { package = "telorite-dptree", path = ".." }
 dptree-upstream = { package = "dptree", version = "=0.5.1" }
 futures = { version = "0.3", default-features = false, features = ["executor"] }
 proptest = "1.6"

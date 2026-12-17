@@ -5,7 +5,7 @@ publish = false
 edition = "2015"
 
 [dependencies]
-renamed = { package = "dptree", path = "../.." }
+renamed = { package = "telorite-dptree", path = "../.." }
 
 [features]
 tagged-dependencies = ["renamed/tagged-dependencies"]
