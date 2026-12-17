@@ -1,5 +1,7 @@
 # dptree
 
+**Telorite package:** use `dptree = { package = "telorite-dptree", version = "0.6.0" }` to keep the existing `dptree` import path. This branch prepares packaging; it does not announce a crates.io release.
+
 **Asynchronous dispatch and typed dependency injection for Rust.** Chains
 and branches select a route; they do not broadcast an event to every handler.
 
