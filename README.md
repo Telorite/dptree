@@ -1,6 +1,6 @@
 # dptree
 
-**Telorite package:** use `dptree = { package = "telorite-dptree", version = "0.6.0" }` to keep the existing `dptree` import path. This branch prepares packaging; it does not announce a crates.io release.
+**Telorite package:** the registry package name for this fork is `telorite-dptree`.
 
 **Asynchronous dispatch and typed dependency injection for Rust.** Chains
 and branches select a route; they do not broadcast an event to every handler.
@@ -8,12 +8,22 @@ and branches select a route; they do not broadcast an event to every handler.
 [Telorite](https://github.com/Telorite) · [CI](https://github.com/Mar2ianen/dptree/actions/workflows/rust.yml) · [Verification](docs/verification.md) · [MIT](LICENSE)
 
 This is the Telorite-maintained fork of [upstream dptree](https://github.com/teloxide/dptree).
-The upstream crates.io package is separate. Use the same Git source everywhere
-handlers cross crate boundaries.
+The upstream crates.io package is separate. Use the same package source
+everywhere handlers cross crate boundaries; a Git revision and a registry
+package are different Cargo sources.
 
 ## Getting started
 
-dptree 0.6.0 requires Rust 1.85+ (edition 2024), has no normal Cargo dependencies, and is distributed as Git source, not on crates.io. Use the immutable release tag:
+dptree 0.6.0 requires Rust 1.85+ (edition 2024) and has no normal Cargo
+dependencies. To use the Telorite registry package and keep the existing
+import:
+
+```toml
+[dependencies]
+dptree = { package = "telorite-dptree", version = "0.6.0" }
+```
+
+For Git-based distribution instead, use the immutable release tag:
 
 ```toml
 [dependencies]
