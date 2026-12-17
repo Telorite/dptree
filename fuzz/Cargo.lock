@@ -27,16 +27,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
-name = "telorite-dptree"
-version = "0.6.0"
-
-[[package]]
 name = "dptree-fuzz"
 version = "0.0.0"
 dependencies = [
- "telorite-dptree",
  "futures",
  "libfuzzer-sys",
+ "telorite-dptree",
 ]
 
 [[package]]
@@ -187,3 +183,7 @@ name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
+
+[[package]]
+name = "telorite-dptree"
+version = "0.6.0"

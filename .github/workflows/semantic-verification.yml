@@ -85,7 +85,7 @@ jobs:
           toolchain: 1.100.1
       - run: cargo +1.100.1 install --locked --version '=0.9.0' cargo-gamma
       - run: cargo fetch --locked
-      - run: cargo gamma run --no-config -p dptree --test-package dptree --whole-test-binaries --jobs 2 --minimum-test-timeout 60 --min-score 80
+      - run: cargo gamma run --no-config -p telorite-dptree --test-package telorite-dptree --whole-test-binaries --jobs 2 --minimum-test-timeout 60 --min-score 80
       - name: Verify mutation lockfile is unchanged
         if: always()
         run: git diff --exit-code -- Cargo.lock
