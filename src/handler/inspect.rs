@@ -73,6 +73,8 @@ where
             }
         },
         SignatureFlow::primitive(F::obligations(), PrimitiveKind::Inspect),
+        #[cfg(feature = "diagnostics")]
+        super::handler_graph::GraphNodeKind::Inspect,
     )
 }
 

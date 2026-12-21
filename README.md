@@ -93,9 +93,54 @@ fn not_found_handler() -> WebHandler {
 - Exact-type dependency injection with copy-on-write binding snapshots and scoped projections.
 - Startup validation of declared dependency requirements, scope-aware signature inference and reachability analysis.
 - Optional `tagged-dependencies` feature for distinct roles of the same value type.
-- Handler descriptions for introspection and interest-set composition.
+- Handler descriptions for interest-set composition; optional `diagnostics` for a structural handler graph.
 - Poll-scoped instrumentation through `Handler::with_poll_context` and `PollContext`.
 - Standard-library-only runtime implementation; no required executor.
+
+### Optional structural diagnostics
+
+`handler.handler_graph()` reports the composition of that same handler,
+not which route any input takes. Enable `diagnostics` to opt in. Snapshot IDs
+are preorder occurrences: repeated clones retain shared internal metadata
+but each occurrence gets its own ID. Static labels added with
+`with_graph_label` do not affect dispatch or dependency injection.
+Signature type names are diagnostic strings, not identity. Custom handlers,
+predicate/projection bodies and context factories are opaque. The API
+returns no input values, type IDs or source locations and does not
+automatically instrument or log a handler.
+
+```sh
+cargo run --locked --features diagnostics --example handler_graph
+```
+
+A Telorite-tests consumer can snapshot the deliberately labelled route
+immediately before passing the very same handler to its mock dispatcher:
+
+```rust,ignore
+let tree: teloxide::dispatching::UpdateHandler<teloxide::RequestError> =
+    build_handler_tree().with_graph_label("service-replies");
+let graph = tree.handler_graph();
+let mut mock = teloxide_tests::MockBot::new(synthetic_update, tree);
+mock.dispatch().await;
+// Match expected labelled occurrences to separately declared synthetic probes.
+// The graph alone does not discover Telegram command names or authorize a route.
+```
+
+Before a registry release of this feature, use one local override in the
+consumer workspace for **all** its registry-identity dptree edges and enable
+the feature via the direct dev dependency. Do not mix a Git Telorite core
+with another registry core just to enable the graph:
+
+```toml
+[dev-dependencies]
+dptree = { package = "telorite-dptree", version = "=0.6.0", features = ["diagnostics"] }
+
+[patch.crates-io]
+telorite-dptree = { path = "../dptree" }
+```
+
+Only `diagnostics`-enabled builds carry graph metadata; the default build
+has no graph allocation, API, or dispatch instrumentation.
 
 ## Platform support
 

@@ -18,6 +18,7 @@ license = "MIT"
 name = "dptree"
 
 [features]
+diagnostics = []
 tagged-dependencies = []
 
 [dev-dependencies]
@@ -36,3 +37,7 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs", "-Znormalize-docs"]
 rustc-args = ["--cfg", "dep_docsrs"]
 cargo-args = ["-Zunstable-options", "-Zrustdoc-scrape-examples"]
+
+[[example]]
+name = "handler_graph"
+required-features = ["diagnostics"]

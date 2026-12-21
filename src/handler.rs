@@ -1,6 +1,8 @@
 mod core;
 mod context;
 mod diagnostics;
+#[cfg(feature = "diagnostics")]
+pub mod handler_graph;
 mod signature;
 mod flow;
 mod effects;

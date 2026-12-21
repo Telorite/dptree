@@ -6,6 +6,8 @@ use crate::{
 };
 
 use super::signature::{HandlerSignature, SignatureFlow};
+#[cfg(feature = "diagnostics")]
+use super::handler_graph::{GraphNodeKind, HandlerGraph, Node};
 use std::{future::Future, ops::ControlFlow, sync::Arc};
 
 /// A composable asynchronous handler with a declared dependency signature.
@@ -44,6 +46,8 @@ use std::{future::Future, ops::ControlFlow, sync::Arc};
 /// built-in trees only.
 pub struct Handler<'a, Output, Descr = description::Unspecified> {
     data: Arc<HandlerData<Descr, DynFn<'a, Output>>>,
+    #[cfg(feature = "diagnostics")]
+    graph: Arc<Node>,
 }
 
 /// Maximum composition depth of a built-in handler tree (issue #4).
@@ -100,7 +104,11 @@ pub type HandlerResult<'a, Output> = BoxFuture<'a, ControlFlow<Output, Dependenc
 // but we do not need it here because of `Arc`.
 impl<Output, Descr> Clone for Handler<'_, Output, Descr> {
     fn clone(&self) -> Self {
-        Handler { data: Arc::clone(&self.data) }
+        Handler {
+            data: Arc::clone(&self.data),
+            #[cfg(feature = "diagnostics")]
+            graph: Arc::clone(&self.graph),
+        }
     }
 }
 
@@ -150,6 +158,8 @@ where
         let depth =
             checked_composed_depth(self.data.depth.saturating_add(next.data.depth).saturating_add(1));
 
+        #[cfg(feature = "diagnostics")]
+        let graph = Node::binary(GraphNodeKind::Chain, &self.graph, &next.graph);
         from_fn_with_flow_depth(
             description,
             move |event, cont| {
@@ -160,6 +170,8 @@ where
             },
             flow,
             depth,
+            #[cfg(feature = "diagnostics")]
+            graph,
         )
     }
 
@@ -215,6 +227,8 @@ where
         let depth =
             checked_composed_depth(self.data.depth.saturating_add(next.data.depth).saturating_add(1));
 
+        #[cfg(feature = "diagnostics")]
+        let graph = Node::binary(GraphNodeKind::Branch, &self.graph, &next.graph);
         from_fn_with_flow_depth(
             required_update_kinds_set,
             move |event, cont| {
@@ -230,6 +244,8 @@ where
             },
             flow,
             depth,
+            #[cfg(feature = "diagnostics")]
+            graph,
         )
     }
 
@@ -256,6 +272,8 @@ where
         let description = Descr::user_defined().merge_chain(self.description());
         let flow = self.data.flow.prepend_obligations(F::obligations());
         let depth = checked_composed_depth(self.data.depth.saturating_add(1));
+        #[cfg(feature = "diagnostics")]
+        let graph = Node::context(&self.graph);
         let factory = Arc::new(factory);
         from_fn_with_flow_depth(
             description,
@@ -271,6 +289,8 @@ where
             },
             flow,
             depth,
+            #[cfg(feature = "diagnostics")]
+            graph,
         )
     }
 
@@ -349,6 +369,23 @@ where
     pub fn sig(&self) -> &HandlerSignature {
         &self.data.flow.signature
     }
+
+    /// Give this occurrence a static developer-chosen diagnostic label.
+    ///
+    /// Changes only metadata, not closure, depth, signature or description.
+    #[cfg(feature = "diagnostics")]
+    #[must_use]
+    pub fn with_graph_label(mut self, label: &'static str) -> Self {
+        self.graph = self.graph.with_label(label);
+        self
+    }
+
+    /// Snapshot built-in composition without executing a handler or inspecting callback bodies.
+    #[cfg(feature = "diagnostics")]
+    #[must_use]
+    pub fn handler_graph(&self) -> HandlerGraph {
+        self.graph.snapshot(self.sig())
+    }
 }
 
 /// Constructs a handler from a function.
@@ -393,13 +430,20 @@ where
     F: MaybeSend + MaybeSync + 'a,
     Fut: Future<Output = ControlFlow<Output, DependencyMap>> + MaybeSend + 'a,
 {
-    from_fn_with_flow(description, f, SignatureFlow::custom(sig))
+    from_fn_with_flow(
+        description,
+        f,
+        SignatureFlow::custom(sig),
+        #[cfg(feature = "diagnostics")]
+        GraphNodeKind::Opaque,
+    )
 }
 
 pub(super) fn from_fn_with_flow<'a, F, Fut, Output, Descr>(
     description: Descr,
     f: F,
     flow: SignatureFlow,
+    #[cfg(feature = "diagnostics")] kind: GraphNodeKind,
 ) -> Handler<'a, Output, Descr>
 where
     F: Fn(DependencyMap, Cont<'a, Output>) -> Fut,
@@ -407,7 +451,13 @@ where
     Fut: Future<Output = ControlFlow<Output, DependencyMap>> + MaybeSend + 'a,
 {
     // Leaf constructors are a tree of depth 1; only composition grows depth.
-    from_fn_with_flow_depth(description, f, flow, 1)
+    #[cfg(feature = "diagnostics")]
+    let graph = Node::leaf(kind, &flow.signature);
+    from_fn_with_flow_depth(
+        description, f, flow, 1,
+        #[cfg(feature = "diagnostics")]
+        graph,
+    )
 }
 
 pub(super) fn from_fn_with_flow_depth<'a, F, Fut, Output, Descr>(
@@ -415,6 +465,7 @@ pub(super) fn from_fn_with_flow_depth<'a, F, Fut, Output, Descr>(
     f: F,
     flow: SignatureFlow,
     depth: u32,
+    #[cfg(feature = "diagnostics")] graph: Arc<Node>,
 ) -> Handler<'a, Output, Descr>
 where
     F: Fn(DependencyMap, Cont<'a, Output>) -> Fut,
@@ -426,6 +477,8 @@ where
         move |event, cont| Box::pin(f(event, cont)) as HandlerResult<'a, Output>,
         flow,
         depth,
+        #[cfg(feature = "diagnostics")]
+        graph,
     )
 }
 
@@ -435,6 +488,7 @@ fn from_boxed_with_flow<'a, F, Output, Descr>(
     f: F,
     flow: SignatureFlow,
     depth: u32,
+    #[cfg(feature = "diagnostics")] graph: Arc<Node>,
 ) -> Handler<'a, Output, Descr>
 where
     F: Fn(DependencyMap, Cont<'a, Output>) -> HandlerResult<'a, Output>
@@ -442,7 +496,11 @@ where
         + MaybeSync
         + 'a,
 {
-    Handler { data: Arc::new(HandlerData { f, description, flow, depth }) }
+    Handler {
+        data: Arc::new(HandlerData { f, description, flow, depth }),
+        #[cfg(feature = "diagnostics")]
+        graph,
+    }
 }
 
 /// Constructs an entry point handler.
@@ -459,7 +517,14 @@ where
     Output: 'a,
     Descr: HandlerDescription,
 {
-    from_boxed_with_flow(Descr::entry(), |event, cont| cont(event), SignatureFlow::entry(), 1)
+    from_boxed_with_flow(
+        Descr::entry(),
+        |event, cont| cont(event),
+        SignatureFlow::entry(),
+        1,
+        #[cfg(feature = "diagnostics")]
+        Node::leaf(GraphNodeKind::Entry, &HandlerSignature::Entry),
+    )
 }
 
 #[cfg(test)]

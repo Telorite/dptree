@@ -61,5 +61,7 @@ where
                 ProjectionKind::Optional => PrimitiveKind::OptionalBind(Type::of::<T>()),
             },
         ),
+        #[cfg(feature = "diagnostics")]
+        super::handler_graph::GraphNodeKind::Projection,
     )
 }
