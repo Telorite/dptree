@@ -50,6 +50,8 @@ jobs:
         run: |
           cargo check --locked --example execution_bounds --target wasm32-unknown-unknown
           cargo check --locked --example execution_bounds --target wasm32-unknown-emscripten
+          cargo check --locked --features diagnostics --example execution_bounds --target wasm32-unknown-unknown
+          cargo check --locked --features diagnostics --example execution_bounds --target wasm32-unknown-emscripten
 
   workerd-dispatch:
     runs-on: ubuntu-latest
