@@ -520,6 +520,7 @@ dependencies = [
  "futures",
  "maplit",
  "proptest",
+ "serde_json",
  "tokio",
  "wasm-bindgen-test",
 ]

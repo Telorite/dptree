@@ -1,0 +1,804 @@
+#![cfg(feature = "declarative")]
+//! T01/T02/T03 acceptance tests with the bundle's own fixtures.
+
+use std::{
+    collections::HashMap,
+    ops::ControlFlow,
+    sync::{Arc, Mutex},
+};
+
+use dptree::{
+    Type,
+    declarative::{
+        CommitError, EvalError, EvalErrorKind, FactoryMeta, OutcomeStatus, Predicate, Ref,
+        RefOrLiteral, Registry, SpecError, TraceOutcome, args, di_type, parse_rule_set_json,
+    },
+    prelude::*,
+};
+use serde_json::Value;
+
+const RULES_JSON: &str = include_str!("declarative_fixtures/rules.json");
+const CASES_JSON: &str = include_str!("declarative_fixtures/cases.json");
+
+#[derive(Clone, Debug)]
+struct Event {
+    text: Option<String>,
+    user: String,
+    reply_user: Option<String>,
+    topic: String,
+    chat: String,
+    at: i64,
+}
+
+impl Event {
+    fn command(&self) -> String {
+        self.text.as_deref().unwrap_or("").trim().to_lowercase()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Act {
+    Interaction { actor: String, verb: String, target: String },
+    Reply(String),
+    Put(String, i64),
+}
+
+type TestError = String;
+type Cooldowns = Arc<Mutex<HashMap<(String, String), i64>>>;
+
+fn missing_event() -> EvalError<TestError> {
+    EvalError {
+        path: String::new(),
+        kind: EvalErrorKind::MissingDependency(di_type::<Event>()),
+    }
+}
+
+fn event_pred<F>(f: F) -> Predicate<TestError>
+where
+    F: Fn(&Event) -> Result<bool, TestError> + Send + Sync + 'static,
+{
+    Arc::new(move |deps: &DependencyMap| {
+        let event = deps.try_get::<Event>().ok_or_else(missing_event)?;
+        f(&event).map_err(|e| EvalError {
+            path: String::new(),
+            kind: EvalErrorKind::Predicate(e),
+        })
+    })
+}
+
+fn fold(text: &str) -> String {
+    // Test-local fold (production NFKC fold is T04's job): lowercase and
+    // keep letters only, which covers the bundle fixtures.
+    text.chars()
+        .filter_map(|c| c.to_lowercase().next())
+        .filter(|c| c.is_alphabetic())
+        .collect()
+}
+
+fn resolve_ref(reference: &Ref, event: &Event) -> Result<String, TestError> {
+    match reference {
+        Ref::User => Ok(event.user.clone()),
+        Ref::Command => Ok(event.command()),
+        Ref::ReplyUser => event
+            .reply_user
+            .clone()
+            .ok_or_else(|| "missing $replyUser".to_owned()),
+        Ref::Topic => Ok(event.topic.clone()),
+        Ref::Chat => Ok(event.chat.clone()),
+    }
+}
+
+fn resolve(value: &RefOrLiteral, event: &Event) -> Result<String, TestError> {
+    value.resolve(|reference| resolve_ref(reference, event))
+}
+
+fn bundle_registry() -> Registry<Act, TestError> {
+    let mut registry = Registry::new();
+
+    registry
+        .predicate_fn(
+            "text.present",
+            FactoryMeta::new("text is present").requires::<Event>(),
+            |args, ctx| {
+                args::no_unknown(args, ctx, &[])?;
+                Ok(event_pred(|e| Ok(e.text.as_deref().is_some_and(|t| !t.is_empty()))))
+            },
+        )
+        .expect("register text.present");
+    registry
+        .predicate_fn(
+            "text.fold_contains",
+            FactoryMeta::new("folded text contains needle").requires::<Event>(),
+            |args, ctx| {
+                args::no_unknown(args, ctx, &["needle"])?;
+                let needle = args::string(args, ctx, "needle")?;
+                let needle = fold(&needle);
+                Ok(event_pred(move |e| {
+                    Ok(e.text.as_deref().is_some_and(|t| fold(t).contains(&needle)))
+                }))
+            },
+        )
+        .expect("register text.fold_contains");
+    registry
+        .predicate_fn(
+            "reply.other",
+            FactoryMeta::new("reply to another user").requires::<Event>(),
+            |args, ctx| {
+                args::no_unknown(args, ctx, &[])?;
+                Ok(event_pred(|e| {
+                    Ok(e.reply_user.as_deref().is_some_and(|other| other != e.user))
+                }))
+            },
+        )
+        .expect("register reply.other");
+    registry
+        .predicate_fn(
+            "text.command",
+            FactoryMeta::new("normalised command is one of").requires::<Event>(),
+            |args, ctx| {
+                args::no_unknown(args, ctx, &["one_of"])?;
+                let one_of = args::string_array(args, ctx, "one_of")?;
+                Ok(event_pred(move |e| Ok(one_of.iter().any(|c| c == &e.command()))))
+            },
+        )
+        .expect("register text.command");
+    registry
+        .predicate_fn(
+            "topic.eq",
+            FactoryMeta::new("topic equals value").requires::<Event>(),
+            |args, ctx| {
+                args::no_unknown(args, ctx, &["value"])?;
+                let value = args::string(args, ctx, "value")?;
+                Ok(event_pred(move |e| Ok(e.topic == value)))
+            },
+        )
+        .expect("register topic.eq");
+    registry
+        .predicate_fn(
+            "cooldown.ready",
+            FactoryMeta::new("cooldown elapsed for key")
+                .requires::<Event>()
+                .requires::<Cooldowns>()
+                .allows_ref("key"),
+            |args, ctx| {
+                args::no_unknown(args, ctx, &["key"])?;
+                let key = args::ref_or_literal(&args::string(args, ctx, "key")?);
+                Ok(Arc::new(move |deps: &DependencyMap| {
+                    let event = deps.try_get::<Event>().ok_or_else(missing_event)?;
+                    let cooldowns =
+                        deps.try_get::<Cooldowns>().ok_or_else(|| EvalError {
+                            path: String::new(),
+                            kind: EvalErrorKind::MissingDependency(di_type::<Cooldowns>()),
+                        })?;
+                    let resolved = resolve(&key, &event).map_err(|e| EvalError {
+                        path: String::new(),
+                        kind: EvalErrorKind::Predicate(e),
+                    })?;
+                    let until = cooldowns
+                        .lock()
+                        .expect("cooldowns poisoned")
+                        .get(&(event.chat.clone(), resolved))
+                        .copied()
+                        .unwrap_or(0);
+                    Ok(event.at >= until)
+                }))
+            },
+        )
+        .expect("register cooldown.ready");
+
+    registry
+        .action_fn(
+            "interaction",
+            FactoryMeta::new("interaction between actor and target")
+                .requires::<Event>()
+                .allows_ref("actor")
+                .allows_ref("verb")
+                .allows_ref("target"),
+            |args, ctx| {
+                args::no_unknown(args, ctx, &["actor", "verb", "target"])?;
+                let actor = args::ref_or_literal(&args::string(args, ctx, "actor")?);
+                let verb = args::ref_or_literal(&args::string(args, ctx, "verb")?);
+                let target = args::ref_or_literal(&args::string(args, ctx, "target")?);
+                Ok(Arc::new(move |deps: &DependencyMap| {
+                    let event = deps.try_get::<Event>().ok_or_else(missing_event)?;
+                    Ok(Act::Interaction {
+                        actor: resolve(&actor, &event).map_err(action_error)?,
+                        verb: resolve(&verb, &event).map_err(action_error)?,
+                        target: resolve(&target, &event).map_err(action_error)?,
+                    })
+                }))
+            },
+        )
+        .expect("register interaction");
+    registry
+        .action_fn(
+            "reply",
+            FactoryMeta::new("reply with fixed text"),
+            |args, ctx| {
+                args::no_unknown(args, ctx, &["text"])?;
+                let text = args::string(args, ctx, "text")?;
+                Ok(Arc::new(move |_deps: &DependencyMap| Ok(Act::Reply(text.clone()))))
+            },
+        )
+        .expect("register reply");
+    registry
+        .action_fn(
+            "cooldown.start",
+            FactoryMeta::new("start cooldown for key")
+                .requires::<Event>()
+                .allows_ref("key"),
+            |args, ctx| {
+                args::no_unknown(args, ctx, &["key", "seconds"])?;
+                let key = args::ref_or_literal(&args::string(args, ctx, "key")?);
+                let seconds = args::integer(args, ctx, "seconds")?;
+                Ok(Arc::new(move |deps: &DependencyMap| {
+                    let event = deps.try_get::<Event>().ok_or_else(missing_event)?;
+                    let resolved = resolve(&key, &event).map_err(action_error)?;
+                    Ok(Act::Put(resolved, event.at + seconds))
+                }))
+            },
+        )
+        .expect("register cooldown.start");
+
+    registry
+}
+
+fn action_error(message: TestError) -> EvalError<TestError> {
+    EvalError { path: String::new(), kind: EvalErrorKind::Action(0, message) }
+}
+
+fn act_to_json(act: &Act) -> Vec<String> {
+    match act {
+        Act::Interaction { actor, verb, target } => {
+            vec!["interaction".into(), actor.clone(), verb.clone(), target.clone()]
+        }
+        Act::Reply(text) => vec!["reply".into(), text.clone()],
+        Act::Put(key, until) => vec!["put".into(), key.clone(), until.to_string()],
+    }
+}
+
+// ---- T01: parse, round-trip, error reporting -------------------------
+
+#[test]
+fn round_trip_preserves_bundle_rules() {
+    let specs = parse_rule_set_json(RULES_JSON).expect("bundle rules parse");
+    assert_eq!(specs.len(), 3);
+    let original: Value = serde_json::from_str(RULES_JSON).expect("fixture json");
+    for (spec, original_rule) in specs.iter().zip(original.as_array().expect("array")) {
+        assert_eq!(&spec.to_json_value(), original_rule, "round-trip {}", spec.id);
+        let reparsed =
+            dptree::declarative::RuleSpec::from_json_value(&spec.to_json_value())
+                .expect("reparse");
+        assert_eq!(&reparsed, spec);
+    }
+}
+
+#[test]
+fn spec_errors_carry_rule_id_and_path_without_panicking() {
+    let cases: Vec<(&str, &str, &str)> = vec![
+        // (json, expected path, expected rule_id)
+        (
+            r#"{"v":1,"id":"r","on":"message.created","when":{"op":"x"},"then":[{"op":"y"}],"bogus":1}"#,
+            "bogus",
+            "r",
+        ),
+        (
+            r#"{"v":2,"id":"r","on":"message.created","when":{"op":"x"},"then":[{"op":"y"}]}"#,
+            "v",
+            "r",
+        ),
+        (
+            r#"{"v":1,"id":"r","on":"message.created","when":{"all":[]},"then":[{"op":"y"}]}"#,
+            "when.all",
+            "r",
+        ),
+        (
+            r#"{"v":1,"id":"r","on":"message.created","when":{"all":[{"op":"x"}],"op":"y"},"then":[{"op":"y"}]}"#,
+            "when",
+            "r",
+        ),
+        (
+            r#"{"v":1,"id":"r","on":"message.created","when":{"op":"x"},"then":[]}"#,
+            "then",
+            "r",
+        ),
+    ];
+    for (json, path, rule_id) in cases {
+        let error = dptree::declarative::RuleSpec::from_json_str(json)
+            .expect_err("must reject");
+        assert_eq!(error.path, path, "json: {json}");
+        assert_eq!(error.rule_id.as_deref(), Some(rule_id), "json: {json}");
+        assert!(error.to_string().contains(rule_id), "{error}");
+    }
+
+    // Garbage of many shapes: errors, never panics.
+    for garbage in ["", "[]", "42", "\"x\"", "{\"when\":", "{\"v\":1}"] {
+        assert!(
+            dptree::declarative::RuleSpec::from_json_str(garbage).is_err(),
+            "{garbage:?}"
+        );
+    }
+}
+
+#[test]
+fn duplicate_ids_and_depth_are_rejected() {
+    let dup = r#"[
+      {"v":1,"id":"a","on":"e","when":{"op":"x"},"then":[{"op":"y"}]},
+      {"v":1,"id":"a","on":"e","when":{"op":"x"},"then":[{"op":"y"}]}
+    ]"#;
+    let error = parse_rule_set_json(dup).expect_err("duplicate ids");
+    assert_eq!(error.rule_id.as_deref(), Some("a"));
+
+    let mut deep = r#"{"op":"x"}"#.to_owned();
+    for _ in 0..40 {
+        deep = format!(r#"{{"not":{deep}}}"#);
+    }
+    let json = format!(
+        r#"{{"v":1,"id":"deep","on":"e","when":{deep},"then":[{{"op":"y"}}]}}"#
+    );
+    let error = dptree::declarative::RuleSpec::from_json_str(&json).expect_err("too deep");
+    assert!(error.message.contains("nesting"), "{error}");
+}
+
+#[test]
+fn compile_errors_carry_path_and_refs_are_typed() {
+    let registry = bundle_registry();
+
+    // Unknown predicate op, path into the tree.
+    let specs = parse_rule_set_json(
+        r#"[{"v":1,"id":"r","on":"message.created","when":{"all":[{"op":"text.present"},{"op":"nope.op"}]},"then":[{"op":"reply","text":"hi"}]}]"#,
+    )
+    .expect("parse");
+    let error = registry.compile_set(specs).map(|_| ()).expect_err("unknown op");
+    assert_eq!(error.path, "when.all[1].op");
+    assert_eq!(error.rule_id.as_deref(), Some("r"));
+
+    // Reference in a predicate argument that does not allow refs.
+    let specs = parse_rule_set_json(
+        r#"[{"v":1,"id":"r","on":"message.created","when":{"op":"text.fold_contains","needle":"$user"},"then":[{"op":"reply","text":"hi"}]}]"#,
+    )
+    .expect("parse");
+    let error = registry.compile_set(specs).map(|_| ()).expect_err("$ref forbidden");
+    assert_eq!(error.path, "when.needle");
+
+    // Unknown reference name in an action.
+    let specs = parse_rule_set_json(
+        r#"[{"v":1,"id":"r","on":"message.created","when":{"op":"text.present"},"then":[{"op":"interaction","actor":"$user","verb":"$command","target":"$boss"}]}]"#,
+    )
+    .expect("parse");
+    let error = registry.compile_set(specs).map(|_| ()).expect_err("unknown $ref");
+    assert_eq!(error.path, "then[0].target");
+
+    // Unknown argument field for a known op.
+    let specs = parse_rule_set_json(
+        r#"[{"v":1,"id":"r","on":"message.created","when":{"op":"text.present","extra":1},"then":[{"op":"reply","text":"hi"}]}]"#,
+    )
+    .expect("parse");
+    let error = registry.compile_set(specs).map(|_| ()).expect_err("unknown arg");
+    assert_eq!(error.path, "when.extra");
+}
+
+// ---- T02/T07 corpus: all 12 bundle cases through the Rust executor ---
+
+#[tokio::test]
+async fn all_twelve_bundle_cases_match_expected_plans() {
+    let registry = bundle_registry();
+    let specs = parse_rule_set_json(RULES_JSON).expect("bundle rules");
+    let set = registry.compile_set(specs).expect("compile bundle rules");
+    assert_eq!(set.rules().len(), 3);
+
+    let cooldowns: Cooldowns = Arc::new(Mutex::new(HashMap::new()));
+    let cases: Value = serde_json::from_str(CASES_JSON).expect("fixture cases");
+
+    for case in cases.as_array().expect("cases array") {
+        let input = case.get("input").expect("input");
+        let event = Event {
+            text: input.get("text").and_then(Value::as_str).map(str::to_owned),
+            user: input
+                .get("user")
+                .and_then(Value::as_str)
+                .unwrap_or("1")
+                .to_owned(),
+            reply_user: input
+                .get("replyUser")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            topic: input
+                .get("topic")
+                .and_then(Value::as_str)
+                .unwrap_or("7")
+                .to_owned(),
+            chat: input
+                .get("chat")
+                .and_then(Value::as_str)
+                .unwrap_or("A")
+                .to_owned(),
+            at: input.get("at").and_then(Value::as_i64).unwrap_or(100),
+        };
+        let event_kind = if input.get("kind").and_then(Value::as_str) == Some("edit") {
+            "message.edited"
+        } else {
+            "message.created"
+        };
+        let chat = event.chat.clone();
+        let cooldowns = Arc::clone(&cooldowns);
+        let collected: Arc<Mutex<Vec<Act>>> = Arc::new(Mutex::new(Vec::new()));
+        let collected_sink = Arc::clone(&collected);
+
+        let deps = dptree::deps![event, cooldowns.clone()];
+        let report = set
+            .execute(event_kind, deps, move |plan, _rule| {
+                let cooldowns = Arc::clone(&cooldowns);
+                let collected = Arc::clone(&collected_sink);
+                let chat = chat.clone();
+                async move {
+                    for act in &plan {
+                        if let Act::Put(key, until) = act {
+                            cooldowns
+                                .lock()
+                                .expect("cooldowns poisoned")
+                                .insert((chat.clone(), key.clone()), *until);
+                        }
+                    }
+                    collected.lock().expect("collected poisoned").extend(plan);
+                    Ok::<(), CommitError<String>>(())
+                }
+            })
+            .await;
+
+        let want: Vec<Vec<String>> = case
+            .get("want")
+            .expect("want")
+            .as_array()
+            .expect("want array")
+            .iter()
+            .map(|row| {
+                row.as_array()
+                    .expect("want row")
+                    .iter()
+                    .map(|cell| match cell {
+                        Value::String(s) => s.clone(),
+                        Value::Number(n) => n.to_string(),
+                        other => panic!("unexpected want cell {other}"),
+                    })
+                    .collect()
+            })
+            .collect();
+        let got: Vec<Vec<String>> =
+            collected.lock().expect("collected").iter().map(act_to_json).collect();
+        assert_eq!(got, want, "case {case}");
+        assert!(!report.halted);
+    }
+}
+
+#[tokio::test]
+async fn standalone_handler_breaks_continues_and_preserves_env() {
+    let registry = bundle_registry();
+    let specs = parse_rule_set_json(RULES_JSON).expect("rules");
+    let set = registry.compile_set(specs).expect("compile");
+    let social = set.rules().iter().find(|r| r.id() == "social").expect("social");
+    let handler = social.handler();
+
+    let hit = Event {
+        text: Some("похвалить".into()),
+        user: "1".into(),
+        reply_user: Some("2".into()),
+        topic: "7".into(),
+        chat: "A".into(),
+        at: 100,
+    };
+    match handler.dispatch(dptree::deps![hit]).await {
+        ControlFlow::Break(Ok(plan)) => assert_eq!(
+            plan,
+            vec![Act::Interaction {
+                actor: "1".into(),
+                verb: "похвалить".into(),
+                target: "2".into()
+            }]
+        ),
+        other => panic!("expected matched plan, got {other:?}"),
+    }
+
+    let miss = Event {
+        text: Some("похвалить".into()),
+        user: "2".into(),
+        reply_user: Some("2".into()),
+        topic: "7".into(),
+        chat: "A".into(),
+        at: 100,
+    };
+    match handler.dispatch(dptree::deps![miss]).await {
+        ControlFlow::Continue(env) => {
+            // Input environment passes through untouched.
+            assert_eq!(env.get::<Event>().user, "2");
+        }
+        other => panic!("expected fallthrough, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn trace_records_skipped_after_short_circuit() {
+    let registry = bundle_registry();
+    let specs = parse_rule_set_json(
+        r#"[{"v":1,"id":"t","on":"message.created","when":{"all":[{"op":"text.present"},{"op":"topic.eq","value":"7"}]},"then":[{"op":"reply","text":"hi"}]}]"#,
+    )
+    .expect("parse");
+    let set = registry.compile_set(specs).expect("compile");
+    let event = Event {
+        text: None,
+        user: "1".into(),
+        reply_user: None,
+        topic: "7".into(),
+        chat: "A".into(),
+        at: 0,
+    };
+    let report = set
+        .execute("message.created", dptree::deps![event], |_plan, _rule| async { Ok::<(), CommitError<String>>(()) })
+        .await;
+    let outcome = &report.outcomes[0];
+    assert!(matches!(outcome.status, OutcomeStatus::Miss));
+    let outcomes: Vec<TraceOutcome> =
+        outcome.trace.iter().map(|entry| entry.outcome.clone()).collect();
+    assert_eq!(outcomes, vec![TraceOutcome::Miss, TraceOutcome::Skipped]);
+    assert_eq!(outcome.trace[1].op.as_deref(), Some("topic.eq"));
+}
+
+// ---- T02: fallible publication check (try_type_check) ----------------
+
+#[test]
+fn publication_check_rejects_missing_dependencies() {
+    let registry = bundle_registry();
+    let specs = parse_rule_set_json(RULES_JSON).expect("rules");
+    let set = registry.compile_set(specs.clone()).expect("compile unchecked");
+
+    for rule in set.rules() {
+        let error = rule
+            .check_requirements(&dptree::deps![], &[])
+            .expect_err("Event is required");
+        assert!(
+            error.missing.iter().any(|ty| ty.id == di_type::<Event>().id),
+            "{error:?}"
+        );
+    }
+
+    let event = Event {
+        text: None,
+        user: "1".into(),
+        reply_user: None,
+        topic: "7".into(),
+        chat: "A".into(),
+        at: 0,
+    };
+    let cooldowns: Cooldowns = Arc::new(Mutex::new(HashMap::new()));
+    let checked = registry
+        .compile_set_checked(specs.clone(), &dptree::deps![event, cooldowns], &[])
+        .expect("all requirements provided");
+    assert_eq!(checked.rules().len(), 3);
+
+    let error = registry
+        .compile_set_checked(specs, &dptree::deps![], &[])
+        .map(|_| ())
+        .expect_err("checked compile must reject");
+    assert!(error.message.contains("unmet"), "{error}");
+}
+
+#[test]
+#[should_panic]
+fn type_check_still_panics_on_missing() {
+    let registry = bundle_registry();
+    let specs = parse_rule_set_json(RULES_JSON).expect("rules");
+    let set = registry.compile_set(specs).expect("compile");
+    dptree::type_check(set.rules()[0].handler().sig(), &dptree::deps![], &[]);
+}
+
+// ---- T03: multi-match executor semantics -----------------------------
+
+fn abc_registry() -> Registry<Act, TestError> {
+    let mut registry = Registry::new();
+    registry
+        .predicate_fn("test.always", FactoryMeta::new("always"), |args, ctx| {
+            args::no_unknown(args, ctx, &[])?;
+            Ok(Arc::new(|_deps| Ok(true)))
+        })
+        .expect("always");
+    registry
+        .predicate_fn("test.never", FactoryMeta::new("never"), |args, ctx| {
+            args::no_unknown(args, ctx, &[])?;
+            Ok(Arc::new(|_deps| Ok(false)))
+        })
+        .expect("never");
+    registry
+        .predicate_fn("test.explode", FactoryMeta::new("explodes"), |args, ctx| {
+            args::no_unknown(args, ctx, &[])?;
+            Ok(Arc::new(|_deps| {
+                Err(EvalError {
+                    path: String::new(),
+                    kind: EvalErrorKind::Predicate("boom".to_owned()),
+                })
+            }))
+        })
+        .expect("explode");
+    registry
+        .action_fn("test.mark", FactoryMeta::new("mark"), |args, ctx| {
+            args::no_unknown(args, ctx, &["name"])?;
+            let name = args::string(args, ctx, "name")?;
+            Ok(Arc::new(move |_deps| Ok(Act::Reply(name.clone()))))
+        })
+        .expect("mark");
+    registry
+}
+
+fn abc_specs(b_when: &str) -> Vec<dptree::declarative::RuleSpec> {
+    parse_rule_set_json(&format!(
+        r#"[
+          {{"v":1,"id":"c","on":"e","priority":30,"flow":"continue","when":{{"op":"test.always"}},"then":[{{"op":"test.mark","name":"c"}}]}},
+          {{"v":1,"id":"a","on":"e","priority":10,"flow":"continue","when":{{"op":"test.always"}},"then":[{{"op":"test.mark","name":"a"}}]}},
+          {{"v":1,"id":"b","on":"e","priority":20,"flow":"stop","when":{{"op":"{b_when}"}},"then":[{{"op":"test.mark","name":"b"}}]}}
+        ]"#
+    ))
+    .expect("abc specs parse")
+}
+
+fn outcome_ids<A, E, CE>(report: &dptree::declarative::ExecutionReport<A, E, CE>) -> Vec<String> {
+    report.outcomes.iter().map(|o| o.rule_id.clone()).collect()
+}
+
+#[tokio::test]
+async fn executor_stop_after_successful_commit_only() {
+    let registry = abc_registry();
+
+    // A=continue, B=stop, C=continue, all match → A, B.
+    let set = registry.compile_set(abc_specs("test.always")).expect("compile");
+    let report = set
+        .execute("e", dptree::deps![], |_plan, _rule| async { Ok::<(), CommitError<String>>(()) })
+        .await;
+    assert_eq!(outcome_ids(&report), vec!["a", "b"]);
+    assert!(report.outcomes.iter().all(|o| o.committed()));
+    assert!(!report.halted);
+
+    // B misses → A, C.
+    let set = registry.compile_set(abc_specs("test.never")).expect("compile");
+    let report = set
+        .execute("e", dptree::deps![], |_plan, _rule| async { Ok::<(), CommitError<String>>(()) })
+        .await;
+    assert_eq!(outcome_ids(&report), vec!["a", "b", "c"]);
+    assert!(matches!(report.outcomes[1].status, OutcomeStatus::Miss));
+
+    // B commit rejected → A, C; rejection is in the journal.
+    let set = registry.compile_set(abc_specs("test.always")).expect("compile");
+    let report = set
+        .execute("e", dptree::deps![], |plan, _rule| async move {
+            if plan == vec![Act::Reply("b".into())] {
+                Err(CommitError::Rejected("denied".to_owned()))
+            } else {
+                Ok(())
+            }
+        })
+        .await;
+    assert_eq!(outcome_ids(&report), vec!["a", "b", "c"]);
+    assert!(matches!(&report.outcomes[1].status, OutcomeStatus::Rejected(msg) if msg == "denied"));
+    assert!(report.outcomes[2].committed());
+}
+
+#[tokio::test]
+async fn executor_isolates_rule_errors_and_halts_on_system_commit_failure() {
+    let registry = abc_registry();
+
+    // Error ≠ miss: r1 explodes, r2 still runs and commits.
+    let specs = parse_rule_set_json(
+        r#"[
+          {"v":1,"id":"boom","on":"e","priority":1,"when":{"op":"test.explode"},"then":[{"op":"test.mark","name":"x"}]},
+          {"v":1,"id":"ok","on":"e","priority":2,"when":{"op":"test.always"},"then":[{"op":"test.mark","name":"y"}]}
+        ]"#,
+    )
+    .expect("parse");
+    let set = registry.compile_set(specs).expect("compile");
+    let report = set
+        .execute("e", dptree::deps![], |_plan, _rule| async { Ok::<(), CommitError<String>>(()) })
+        .await;
+    assert!(matches!(report.outcomes[0].status, OutcomeStatus::Error(_)));
+    assert!(report.outcomes[1].committed());
+
+    // not(error) stays an error, never a miss.
+    let specs = parse_rule_set_json(
+        r#"[{"v":1,"id":"n","on":"e","when":{"not":{"op":"test.explode"}},"then":[{"op":"test.mark","name":"x"}]}]"#,
+    )
+    .expect("parse");
+    let set = registry.compile_set(specs).expect("compile");
+    let report = set
+        .execute("e", dptree::deps![], |_plan, _rule| async { Ok::<(), CommitError<String>>(()) })
+        .await;
+    assert!(matches!(report.outcomes[0].status, OutcomeStatus::Error(_)));
+
+    // Systemic commit failure halts before later rules.
+    let set = registry.compile_set(abc_specs("test.always")).expect("compile");
+    let report = set
+        .execute("e", dptree::deps![], |plan, _rule| async move {
+            if plan == vec![Act::Reply("a".into())] {
+                Err(CommitError::System("db down".to_owned()))
+            } else {
+                Ok(())
+            }
+        })
+        .await;
+    assert!(report.halted);
+    assert_eq!(outcome_ids(&report), vec!["a"]);
+    assert!(matches!(report.outcomes[0].status, OutcomeStatus::SystemError(_)));
+}
+
+#[tokio::test]
+async fn executor_skips_other_event_kinds_and_orders_by_priority_then_id() {
+    let registry = abc_registry();
+    let specs = parse_rule_set_json(
+        r#"[
+          {"v":1,"id":"b","on":"other","priority":5,"when":{"op":"test.always"},"then":[{"op":"test.mark","name":"b"}]},
+          {"v":1,"id":"a","on":"e","priority":5,"when":{"op":"test.always"},"then":[{"op":"test.mark","name":"a"}]},
+          {"v":1,"id":"c","on":"e","priority":1,"when":{"op":"test.always"},"then":[{"op":"test.mark","name":"c"}]}
+        ]"#,
+    )
+    .expect("parse");
+    let set = registry.compile_set(specs).expect("compile");
+    // Sorted: c(1), a(5), b(5) — id breaks the priority tie.
+    let ids: Vec<&str> = set.rules().iter().map(|r| r.id()).collect();
+    assert_eq!(ids, vec!["c", "a", "b"]);
+
+    let report = set
+        .execute("e", dptree::deps![], |_plan, _rule| async { Ok::<(), CommitError<String>>(()) })
+        .await;
+    assert!(matches!(report.outcomes[2].status, OutcomeStatus::SkippedEventKind));
+}
+
+#[tokio::test]
+async fn invalid_set_does_not_displace_working_one() {
+    let registry = abc_registry();
+    let working = registry.compile_set(abc_specs("test.always")).expect("compile");
+
+    let broken = parse_rule_set_json(
+        r#"[{"v":1,"id":"x","on":"e","when":{"op":"missing.op"},"then":[{"op":"test.mark","name":"x"}]}]"#,
+    )
+    .expect("parse");
+    assert!(registry.compile_set(broken).is_err());
+
+    let report = working
+        .execute("e", dptree::deps![], |_plan, _rule| async { Ok::<(), CommitError<String>>(()) })
+        .await;
+    assert_eq!(outcome_ids(&report), vec!["a", "b"]);
+}
+
+#[tokio::test]
+async fn long_rule_list_executes_without_recursive_branching() {
+    let registry = abc_registry();
+    let mut json = String::from("[");
+    for i in 0..2000 {
+        if i > 0 {
+            json.push(',');
+        }
+        json.push_str(&format!(
+            r#"{{"v":1,"id":"r{i:04}","on":"e","priority":{i},"when":{{"op":"test.never"}},"then":[{{"op":"test.mark","name":"x"}}]}}"#
+        ));
+    }
+    json.push(']');
+    let specs = parse_rule_set_json(&json).expect("parse 2000");
+    let set = registry.compile_set(specs).expect("compile 2000");
+    let report = set
+        .execute("e", dptree::deps![], |_plan, _rule| async { Ok::<(), CommitError<String>>(()) })
+        .await;
+    assert_eq!(report.outcomes.len(), 2000);
+    assert!(report.outcomes.iter().all(|o| matches!(o.status, OutcomeStatus::Miss)));
+}
+
+#[test]
+fn registry_metadata_lists_operations() {
+    let registry = bundle_registry();
+    let predicates: Vec<String> =
+        registry.predicates().iter().map(|info| info.name.clone()).collect();
+    assert!(predicates.contains(&"text.command".to_owned()));
+    assert!(predicates.contains(&"cooldown.ready".to_owned()));
+    let actions: Vec<String> =
+        registry.actions().iter().map(|info| info.name.clone()).collect();
+    assert_eq!(actions.len(), 3);
+    let _types: Vec<Type> = vec![di_type::<Event>()];
+}
+
+#[allow(dead_code)]
+fn _spec_error_type(_: SpecError) {}

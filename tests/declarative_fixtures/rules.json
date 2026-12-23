@@ -1,0 +1,17 @@
+[
+  {
+    "v":1, "id":"social", "on":"message.created", "priority":10, "flow":"continue",
+    "when":{"all":[{"op":"reply.other"},{"op":"text.command","one_of":["пожать руку","похвалить"]}]},
+    "then":[{"op":"interaction","actor":"$user","verb":"$command","target":"$replyUser"}]
+  },
+  {
+    "v":1, "id":"support", "on":"message.created", "priority":20, "flow":"continue",
+    "when":{"all":[{"op":"text.present"},{"op":"text.fold_contains","needle":"привет"}]},
+    "then":[{"op":"reply","text":"Поддержка → @example_help"}]
+  },
+  {
+    "v":1, "id":"faq", "on":"message.created", "priority":30, "flow":"continue",
+    "when":{"all":[{"op":"topic.eq","value":"7"},{"op":"text.command","one_of":["цены","цены?","тарифы","тарифы?"]},{"op":"cooldown.ready","key":"faq/$topic"}]},
+    "then":[{"op":"cooldown.start","key":"faq/$topic","seconds":60},{"op":"reply","text":"Тарифы в закрепе"}]
+  }
+]

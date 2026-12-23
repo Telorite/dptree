@@ -69,6 +69,8 @@
 
 mod handler;
 
+#[cfg(feature = "declarative")]
+pub mod declarative;
 pub mod di;
 pub mod prelude;
 pub mod send;

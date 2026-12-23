@@ -62,9 +62,34 @@ fn print_types<'a>(
 /// // Panics with a proper message.
 /// dptree::type_check(handler.sig(), &dptree::deps![A /* Missing `B` */], &[]);
 /// ```
-pub fn type_check(sig: &HandlerSignature, container: &DependencyMap, assumptions: &[Type]) {
+/// Failure of [`try_type_check`]: the declared obligations that neither the
+/// container nor the assumptions provide.
+#[derive(Clone, Debug)]
+pub struct TypeCheckError {
+    /// Types required by the handler but not provided.
+    pub missing: Vec<Type>,
+    message: String,
+}
+
+impl std::fmt::Display for TypeCheckError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for TypeCheckError {}
+
+/// Fallible counterpart of [`type_check`]: reports missing dependencies as
+/// a [`TypeCheckError`] instead of panicking, so callers validating
+/// untrusted or dynamically assembled handler trees can reject publication
+/// programmatically.
+pub fn try_type_check(
+    sig: &HandlerSignature,
+    container: &DependencyMap,
+    assumptions: &[Type],
+) -> Result<(), TypeCheckError> {
     let HandlerSignature::Other { obligations, .. } = sig else {
-        return;
+        return Ok(());
     };
 
     let available = |ty: &Type| {
@@ -98,12 +123,24 @@ pub fn type_check(sig: &HandlerSignature, container: &DependencyMap, assumptions
             .collect::<String>();
         let required = print_types(required_sorted.iter().copied(), |ty| format!("`{}`", ty.name));
         let provided = print_types(provided_sorted.iter().copied(), |ty| format!("`{}`", ty.name));
+        let missing_types: Vec<Type> =
+            obligations.keys().filter(|ty| !available(ty)).copied().collect();
         let missing = print_types(by_label(obligations.keys().filter(|ty| !available(ty))), |ty| {
             format!("`{}` from {}", ty.name, obligations[ty])
         });
-        panic!(
-            "Your handler accepts the following types:\n    {}\nBut only the following values were given to it:\n    {}\nThe missing values are:\n    {}\n\nMake sure all the required values are provided to the handler. For more information, visit <https://docs.rs/dptree/latest/dptree>.\n{}",
-            required, provided, missing, collisions,
-        );
+        return Err(TypeCheckError {
+            missing: missing_types,
+            message: format!(
+                "Your handler accepts the following types:\n    {}\nBut only the following values were given to it:\n    {}\nThe missing values are:\n    {}\n\nMake sure all the required values are provided to the handler. For more information, visit <https://docs.rs/dptree/latest/dptree>.\n{}",
+                required, provided, missing, collisions,
+            ),
+        });
+    }
+    Ok(())
+}
+
+pub fn type_check(sig: &HandlerSignature, container: &DependencyMap, assumptions: &[Type]) {
+    if let Err(error) = try_type_check(sig, container, assumptions) {
+        panic!("{}", error.message);
     }
 }

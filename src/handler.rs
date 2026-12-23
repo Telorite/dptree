@@ -23,7 +23,7 @@ mod try_map;
 pub use self::core::*;
 pub use context::PollContext;
 pub use description::HandlerDescription;
-pub use diagnostics::type_check;
+pub use diagnostics::{TypeCheckError, try_type_check, type_check};
 pub use endpoint::*;
 pub use fallible::Fallible;
 pub use filter::*;
