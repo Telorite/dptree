@@ -35,8 +35,8 @@ use std::{future::Future, ops::ControlFlow, sync::Arc};
 /// Dispatch polling and dropping recurse once per composition level, so an
 /// unbounded chain/branch tree eventually overflows the stack and aborts
 /// the process instead of failing recoverably. Built-in composition
-/// therefore enforces [`MAX_HANDLER_DEPTH`]: `chain`, `branch`, and
-/// `with_poll_context` panic at construction time (catchable with
+/// therefore enforces [`MAX_HANDLER_DEPTH`]: `chain`, `branch`,
+/// `with_poll_context`, and `reloadable` (feature `hot-reload`) panic at construction time (catchable with
 /// `catch_unwind`, like the existing dead-code panic) when the composed
 /// depth would exceed the limit. Trees composed solely of built-in
 /// combinators at or below the limit dispatch and drop safely on ordinary
@@ -353,6 +353,7 @@ where
     }
 
     /// Composition depth of this handler tree; see [`MAX_HANDLER_DEPTH`].
+    #[cfg(feature = "hot-reload")]
     pub(crate) fn composition_depth(&self) -> u32 {
         self.data.depth
     }
@@ -362,7 +363,7 @@ where
 impl<'a, Output, Descr> Handler<'a, Output, Descr>
 where
     Output: 'a,
-    Descr: HandlerDescription + Clone,
+    Descr: HandlerDescription + Clone + PartialEq,
 {
     /// Splits this handler into a stable route and a [`ReloadHandle`] that
     /// can atomically publish a replacement generation (feature
@@ -376,8 +377,14 @@ where
     ///
     /// The route keeps `self`'s signature and description; the flow is
     /// sealed conservatively (`may_skip`), like [`from_fn`]. Replacements
-    /// must match the signature and not exceed this handler's depth; see
-    /// [`ReloadHandle::replace`].
+    /// must match the signature and description and not exceed this
+    /// handler's depth; see [`ReloadHandle::replace`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the route's composed depth would exceed
+    /// [`MAX_HANDLER_DEPTH`] (i.e. `self` is already at the limit), like
+    /// the other built-in composition constructors.
     ///
     /// # Examples
     ///

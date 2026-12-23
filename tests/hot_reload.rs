@@ -45,12 +45,16 @@ async fn suspended_call_finishes_on_old_generation_and_frees_it() {
     let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
     let gate_rx = Arc::new(Mutex::new(Some(gate_rx)));
 
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let entered_for_handler = Arc::clone(&entered);
     let counter = DropCounter(Arc::clone(&drops));
     let handler_a: Handler<'static, Out> = dptree::endpoint(move || {
         let gate_rx = Arc::clone(&gate_rx);
+        let entered = Arc::clone(&entered_for_handler);
         let _counter = &counter;
         async move {
             let rx = gate_rx.lock().expect("gate lock").take();
+            entered.notify_one();
             if let Some(rx) = rx {
                 let _ = rx.await;
             }
@@ -64,12 +68,17 @@ async fn suspended_call_finishes_on_old_generation_and_frees_it() {
     let suspended = route.clone();
     let task = tokio::spawn(async move { suspended.dispatch(dptree::deps![]).await });
 
-    // Let the call get suspended inside generation "a".
-    tokio::task::yield_now().await;
-    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    // Deterministically wait until the call is suspended inside "a".
+    entered.notified().await;
 
     let previous = handle.replace(endpoint_of("b")).expect("compatible swap");
     drop(previous);
+    // The snapshot held by the suspended call alone keeps "a" alive.
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        0,
+        "generation a must survive while its call is suspended"
+    );
 
     // The in-flight call still finishes as "a" ...
     gate_tx.send(()).expect("release gate");
@@ -98,6 +107,11 @@ async fn chain_continuation_runs_exactly_once_and_swap_changes_filter() {
     });
 
     assert_eq!(tree.dispatch(dptree::deps![5i32]).await, ControlFlow::Break("continued"));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Decline before the swap: continuation still must not run.
+    let declined = tree.dispatch(dptree::deps![-3i32]).await;
+    assert!(matches!(declined, ControlFlow::Continue(_)));
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
     // Filter declines: continuation must not run, dispatch falls through.
@@ -178,39 +192,118 @@ async fn incompatible_handler_is_rejected_without_touching_current() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_dispatch_and_replace_never_mix_or_panic() {
     const DISPATCHES_PER_TASK: usize = 20_000;
-    let (route, handle) = endpoint_of("a").reloadable();
+    // Generations are observable pairs: A matches input 1, B matches
+    // input 2, anything else falls through to the fallback branch. A
+    // mixed load (filter from A, endpoint from B) would produce the
+    // forbidden pairings (1 -> "B") or (2 -> "A").
+    fn generation_a() -> Handler<'static, Out> {
+        dptree::filter(|x: i32| x == 1).endpoint(|| async { "A" })
+    }
+    fn generation_b() -> Handler<'static, Out> {
+        dptree::filter(|x: i32| x == 2).endpoint(|| async { "B" })
+    }
+    let (route, handle) = generation_a().reloadable();
+    let tree: Handler<'static, Out> = dptree::entry()
+        .branch(route)
+        .branch(dptree::endpoint(|| async { "F" }));
 
     let mut tasks = Vec::new();
     for _ in 0..8 {
-        let route = route.clone();
+        let tree = tree.clone();
         tasks.push(tokio::spawn(async move {
-            let mut seen_a = 0usize;
-            let mut seen_b = 0usize;
-            for _ in 0..DISPATCHES_PER_TASK {
-                match route.dispatch(dptree::deps![]).await {
-                    ControlFlow::Break("a") => seen_a += 1,
-                    ControlFlow::Break("b") => seen_b += 1,
-                    ControlFlow::Break(other) => panic!("foreign generation observed: {other}"),
-                    ControlFlow::Continue(_) => panic!("endpoint route continued to outer cont"),
+            for i in 0..DISPATCHES_PER_TASK {
+                let input = if i % 2 == 0 { 1 } else { 2 };
+                match tree.dispatch(dptree::deps![input]).await {
+                    ControlFlow::Break("A") => assert_eq!(input, 1, "mixed generation: B filter, A endpoint"),
+                    ControlFlow::Break("B") => assert_eq!(input, 2, "mixed generation: A filter, B endpoint"),
+                    ControlFlow::Break("F") => {}
+                    ControlFlow::Break(other) => panic!("foreign output: {other}"),
+                    ControlFlow::Continue(_) => panic!("branch route fell through past fallback"),
                 }
             }
-            (seen_a, seen_b)
         }));
     }
 
     for i in 0..200 {
-        let next = if i % 2 == 0 { "b" } else { "a" };
-        handle.replace(endpoint_of(next)).expect("compatible swap");
+        if i % 2 == 0 {
+            handle.replace(generation_b()).expect("compatible swap");
+        } else {
+            handle.replace(generation_a()).expect("compatible swap");
+        }
         if i % 10 == 0 {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     }
 
     for task in tasks {
-        let (seen_a, seen_b) = tokio::time::timeout(std::time::Duration::from_secs(30), task)
+        tokio::time::timeout(std::time::Duration::from_secs(30), task)
             .await
             .expect("dispatch task timed out")
             .expect("dispatch task");
-        assert_eq!(seen_a + seen_b, DISPATCHES_PER_TASK);
     }
+}
+
+#[tokio::test]
+async fn handle_clone_publishes_to_same_route() {
+    let (route, handle) = endpoint_of("a").reloadable();
+    let handle_clone = handle.clone();
+    handle_clone.replace(endpoint_of("b")).expect("compatible swap via clone");
+    assert_eq!(route.dispatch(dptree::deps![]).await, ControlFlow::Break("b"));
+}
+
+#[tokio::test]
+async fn depth_and_continues_mismatches_are_rejected() {
+    // Depth: inspect (depth 1) vs inspect.chain(inspect) (depth 3), same
+    // empty signature — must be rejected on depth alone.
+    let (route, handle) = dptree::inspect(|| ()).reloadable();
+    let deep: Handler<'static, ()> = dptree::inspect(|| ()).chain(dptree::inspect(|| ()));
+    assert!(handle.replace(deep).is_err(), "deeper candidate must be rejected");
+    drop(route);
+
+    // Continues-only mismatch: endpoint (continues=false) vs inspect
+    // (continues=true), both with no obligations.
+    let (route, handle) = endpoint_of("a").reloadable();
+    let inspect_only: Handler<'static, Out> = dptree::inspect(|| ());
+    assert!(handle.replace(inspect_only).is_err(), "continues mismatch must be rejected");
+    assert_eq!(route.dispatch(dptree::deps![]).await, ControlFlow::Break("a"));
+}
+
+#[test]
+fn mismatched_description_is_rejected() {
+    use std::collections::HashSet;
+
+    use dptree::description::{EventKind, InterestSet};
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+    enum Kind {
+        A,
+        B,
+    }
+    impl EventKind for Kind {
+        fn full_set() -> HashSet<Self> {
+            HashSet::from([Kind::A, Kind::B])
+        }
+        fn empty_set() -> HashSet<Self> {
+            HashSet::new()
+        }
+    }
+
+    fn filter_kind(
+        filtered: HashSet<Kind>,
+    ) -> Handler<'static, (), InterestSet<Kind>> {
+        dptree::filter_with_description(InterestSet::new_filter(filtered), |k: Kind| {
+            matches!(k, Kind::A)
+        })
+    }
+
+    let (_route, handle) = filter_kind(HashSet::from([Kind::A])).reloadable();
+    // Same signature and depth, different advertised event kinds.
+    assert!(
+        handle.replace(filter_kind(HashSet::from([Kind::B]))).is_err(),
+        "description mismatch must be rejected"
+    );
+    // Identical description is accepted.
+    handle
+        .replace(filter_kind(HashSet::from([Kind::A])))
+        .expect("matching description must be accepted");
 }

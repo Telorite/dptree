@@ -14,12 +14,15 @@
 //! Replacement is deliberately conservative: the candidate must have the
 //! same [`HandlerSignature`] as the handler the route was created with
 //! (compared ignoring diagnostic source locations, which are not part of
-//! the interface) and must not be deeper than it (the route's declared
-//! composition depth stays truthful). The route's [`HandlerDescription`] is
-//! fixed at creation time from the initial handler; a replacement whose
-//! observable event kinds differ is the caller's responsibility to reject by
-//! choosing a compatible subtree — the signature check cannot see descriptions,
-//! which carry no equality bound in general.
+//! the interface), must not be deeper than it (the route's declared
+//! composition depth stays truthful for built-in compositions; custom
+//! handlers own their recursion, as everywhere in dptree), and must carry
+//! a [`HandlerDescription`] equal to the route's. The description check
+//! is what keeps pre-dispatch filtering by description (e.g.
+//! `InterestSet`) sound across swaps: a generation observing different
+//! event kinds than the route advertises is rejected. This is why the
+//! hot-reload entry points require `Descr: Clone + PartialEq` — a new
+//! API, so no existing handler gains bounds.
 //!
 //! The snapshot is taken per route entry. An owner that must pin one
 //! generation across several entries within a single event can call
@@ -40,17 +43,24 @@ use super::{Handler, HandlerDescription, HandlerSignature, description};
 ///
 /// Cloning is cheap and all clones share one storage: a replacement made
 /// through any clone is visible to every clone of the route.
+///
+/// Do not capture a handle (or route clone) inside an installed
+/// generation's closures: storage → generation → handle → storage is a
+/// reference cycle that keeps the generation alive after all external
+/// references drop. Capture [`ReloadHandle::load`] snapshots instead.
 pub struct ReloadHandle<'a, Output, Descr = description::Unspecified> {
     current: Arc<ArcSwap<Handler<'a, Output, Descr>>>,
     expected_signature: HandlerSignature,
+    expected_description: Descr,
     max_depth: u32,
 }
 
-impl<Output, Descr> Clone for ReloadHandle<'_, Output, Descr> {
+impl<Output, Descr: Clone> Clone for ReloadHandle<'_, Output, Descr> {
     fn clone(&self) -> Self {
         ReloadHandle {
             current: Arc::clone(&self.current),
             expected_signature: self.expected_signature.clone(),
+            expected_description: self.expected_description.clone(),
             max_depth: self.max_depth,
         }
     }
@@ -59,11 +69,12 @@ impl<Output, Descr> Clone for ReloadHandle<'_, Output, Descr> {
 impl<'a, Output, Descr> ReloadHandle<'a, Output, Descr>
 where
     Output: 'a,
-    Descr: HandlerDescription,
+    Descr: HandlerDescription + Clone + PartialEq,
 {
     pub(super) fn new(initial: Handler<'a, Output, Descr>, max_depth: u32) -> Self {
         ReloadHandle {
             expected_signature: initial.sig().clone(),
+            expected_description: initial.description().clone(),
             current: Arc::new(ArcSwap::from_pointee(initial)),
             max_depth,
         }
@@ -76,16 +87,18 @@ where
     /// Atomically publishes `next` as the handler seen by subsequent route
     /// entries and returns the previously installed handler.
     ///
-    /// The candidate is accepted only if its [`HandlerSignature`] equals
-    /// the signature the route was created with and its composition depth
-    /// does not exceed the initial handler's. An incompatible candidate
-    /// is returned inside [`IncompatibleHandler`] and the installed
-    /// handler is left unchanged; this method never panics on mismatch.
+    /// The candidate is accepted only if its [`HandlerSignature`] matches
+    /// the route's (ignoring diagnostic locations), its description
+    /// equals the route's, and its composition depth does not exceed the
+    /// initial handler's. An incompatible candidate is returned inside
+    /// [`IncompatibleHandler`] and the installed handler is left
+    /// unchanged; this method never panics on mismatch.
     pub fn replace(
         &self,
         next: Handler<'a, Output, Descr>,
     ) -> Result<Handler<'a, Output, Descr>, IncompatibleHandler<'a, Output, Descr>> {
         let compatible = signatures_compatible(next.sig(), &self.expected_signature)
+            && *next.description() == self.expected_description
             && next.composition_depth() <= self.max_depth;
         if !compatible {
             return Err(IncompatibleHandler(next));
@@ -93,6 +106,13 @@ where
         let previous = self.current.swap(Arc::new(next));
         Ok((*previous).clone())
     }
+}
+
+impl<'a, Output, Descr> ReloadHandle<'a, Output, Descr>
+where
+    Output: 'a,
+    Descr: HandlerDescription,
+{
 
     /// Loads the currently installed handler as an owned snapshot value.
     ///
@@ -103,8 +123,18 @@ where
     }
 
     /// The signature a replacement candidate must match.
+    ///
+    /// Compatibility comparison ignores diagnostic source locations, so
+    /// do not compare candidates against this value with `==`: a handler
+    /// built at another call site carries different obligation locations
+    /// despite being compatible.
     pub fn expected_signature(&self) -> &HandlerSignature {
         &self.expected_signature
+    }
+
+    /// The description a replacement candidate must equal.
+    pub fn expected_description(&self) -> &Descr {
+        &self.expected_description
     }
 }
 
