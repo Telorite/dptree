@@ -5,6 +5,8 @@ use crate::{
     send::{BoxFuture, MaybeSend, MaybeSync},
 };
 
+#[cfg(feature = "hot-reload")]
+use super::reload::ReloadHandle;
 use super::signature::{HandlerSignature, SignatureFlow};
 use std::{future::Future, ops::ControlFlow, sync::Arc};
 
@@ -348,6 +350,71 @@ where
     /// Returns this handler's run-time type signature.
     pub fn sig(&self) -> &HandlerSignature {
         &self.data.flow.signature
+    }
+
+    /// Composition depth of this handler tree; see [`MAX_HANDLER_DEPTH`].
+    pub(crate) fn composition_depth(&self) -> u32 {
+        self.data.depth
+    }
+}
+
+#[cfg(feature = "hot-reload")]
+impl<'a, Output, Descr> Handler<'a, Output, Descr>
+where
+    Output: 'a,
+    Descr: HandlerDescription + Clone,
+{
+    /// Splits this handler into a stable route and a [`ReloadHandle`] that
+    /// can atomically publish a replacement generation (feature
+    /// `hot-reload`).
+    ///
+    /// The route executes the snapshot installed at entry with the
+    /// caller's original continuation, so `chain`/`branch` composition
+    /// around the route behaves exactly as it would around `self`. Every
+    /// clone of the route shares the handle's storage. A call suspended
+    /// inside the subtree finishes on the generation it entered with.
+    ///
+    /// The route keeps `self`'s signature and description; the flow is
+    /// sealed conservatively (`may_skip`), like [`from_fn`]. Replacements
+    /// must match the signature and not exceed this handler's depth; see
+    /// [`ReloadHandle::replace`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() {
+    /// use dptree::prelude::*;
+    ///
+    /// let initial: Handler<'static, &'static str> = dptree::endpoint(|| async { "a" });
+    /// let (route, handle) = initial.reloadable();
+    ///
+    /// assert_eq!(route.dispatch(dptree::deps![]).await, ControlFlow::Break("a"));
+    /// handle
+    ///     .replace(dptree::endpoint(|| async { "b" }))
+    ///     .expect("compatible swap");
+    /// assert_eq!(route.dispatch(dptree::deps![]).await, ControlFlow::Break("b"));
+    /// # }
+    /// ```
+    #[must_use]
+    #[track_caller]
+    pub fn reloadable(self) -> (Self, ReloadHandle<'a, Output, Descr>) {
+        let description = self.description().clone();
+        let flow = SignatureFlow::custom(self.sig().clone());
+        let depth = checked_composed_depth(self.data.depth.saturating_add(1));
+        let handle = ReloadHandle::new(self, depth - 1);
+        let storage = handle.storage();
+        let route = from_fn_with_flow_depth(
+            description,
+            move |event, cont| {
+                let snapshot = storage.load_full();
+                let next = (*snapshot).clone();
+                next.execute_boxed(event, cont)
+            },
+            flow,
+            depth,
+        );
+        (route, handle)
     }
 }
 

@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.6.1 — unreleased
+
+Adds the opt-in `hot-reload` feature: `Handler::reloadable` splits a
+prepared handler into a stable route and a `ReloadHandle` that atomically
+publishes replacement generations. Each route entry executes one snapshot
+with the caller's original continuation, so `chain`/`branch` semantics are
+preserved; in-flight calls finish on their entry generation. Candidates
+must match the route's signature (ignoring diagnostic source locations)
+and not exceed its depth, and are otherwise rejected without touching the
+installed handler. Without the feature the public API, dependency tree,
+and hot path are unchanged. Not yet published to crates.io.
+
 ## 0.6.0 — GitHub source release
 
 The first stable 0.6 release of this fork. It includes the rc.1 and rc.2
