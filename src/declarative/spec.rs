@@ -142,11 +142,7 @@ impl std::fmt::Display for SpecError {
 
 impl std::error::Error for SpecError {}
 
-fn err(
-    rule_id: Option<String>,
-    path: impl Into<String>,
-    message: impl Into<String>,
-) -> SpecError {
+fn err(rule_id: Option<String>, path: impl Into<String>, message: impl Into<String>) -> SpecError {
     SpecError::new(rule_id, path, message)
 }
 
@@ -192,20 +188,13 @@ fn parse_condition(
         ));
     }
     *budget = budget.checked_sub(1).ok_or_else(|| {
-        err(
-            rule_id.clone(),
-            path,
-            format!("condition tree exceeds {MAX_CONDITION_NODES} nodes"),
-        )
+        err(rule_id.clone(), path, format!("condition tree exceeds {MAX_CONDITION_NODES} nodes"))
     })?;
-    let obj = value.as_object().ok_or_else(|| {
-        err(rule_id.clone(), path, "condition must be an object")
-    })?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| err(rule_id.clone(), path, "condition must be an object"))?;
     let has = |key: &str| obj.contains_key(key);
-    let kinds = ["all", "any", "not", "op"]
-        .iter()
-        .filter(|key| has(key))
-        .count();
+    let kinds = ["all", "any", "not", "op"].iter().filter(|key| has(key)).count();
     if kinds == 0 {
         return Err(err(
             rule_id.clone(),
@@ -247,11 +236,7 @@ fn parse_condition(
             let child_path = format!("{path}.{key}[{index}]");
             children.push(parse_condition(item, rule_id, &child_path, depth + 1, budget)?);
         }
-        return Ok(if key == "all" {
-            Condition::All(children)
-        } else {
-            Condition::Any(children)
-        });
+        return Ok(if key == "all" { Condition::All(children) } else { Condition::Any(children) });
     }
     if has("not") {
         for other in obj.keys() {
@@ -307,23 +292,13 @@ fn check_value_strings(
         ));
     }
     *budget = budget.checked_sub(1).ok_or_else(|| {
-        err(
-            rule_id.clone(),
-            path,
-            format!("argument tree exceeds {MAX_JSON_NODES} nodes"),
-        )
+        err(rule_id.clone(), path, format!("argument tree exceeds {MAX_JSON_NODES} nodes"))
     })?;
     match value {
         Value::String(s) => check_string(rule_id, path, s),
         Value::Array(items) => {
             for (index, item) in items.iter().enumerate() {
-                check_value_strings(
-                    rule_id,
-                    &format!("{path}[{index}]"),
-                    item,
-                    depth + 1,
-                    budget,
-                )?;
+                check_value_strings(rule_id, &format!("{path}[{index}]"), item, depth + 1, budget)?;
             }
             Ok(())
         }
@@ -344,9 +319,8 @@ fn parse_action(
     rule_id: &Option<String>,
     path: &str,
 ) -> Result<ActionCall, SpecError> {
-    let obj = value
-        .as_object()
-        .ok_or_else(|| err(rule_id.clone(), path, "action must be an object"))?;
+    let obj =
+        value.as_object().ok_or_else(|| err(rule_id.clone(), path, "action must be an object"))?;
     let op_path = format!("{path}.op");
     let op = required_string(rule_id, obj, "op", &op_path)?;
     if op.is_empty() {
@@ -367,6 +341,15 @@ fn parse_action(
 
 /// Validates a programmatically constructed [`RuleSpec`] so callers cannot
 /// bypass JSON-boundary invariants by building structs directly in Rust.
+///
+/// Reserved argument keys are deliberately asymmetric: predicate args
+/// reject `op|all|any|not` because a predicate node
+/// `{"op": …, "all": …}` is genuinely ambiguous, while action nodes are
+/// flat (no group keys exist in `then`), so only `op` is reserved there.
+///
+/// Programmatic condition trees must stay within `MAX_CONDITION_DEPTH`
+/// (the JSON boundary enforces this): `to_json_value` and derived
+/// `Clone`/`Debug`/drop recurse over the tree shape.
 pub(crate) fn validate_spec(spec: &RuleSpec) -> Result<(), SpecError> {
     let rid = if spec.id.chars().count() <= MAX_ID_LEN && !spec.id.is_empty() {
         Some(spec.id.clone())
@@ -408,11 +391,7 @@ pub(crate) fn validate_spec(spec: &RuleSpec) -> Result<(), SpecError> {
             ));
         }
         *budget = budget.checked_sub(1).ok_or_else(|| {
-            err(
-                rid.clone(),
-                path,
-                format!("condition tree exceeds {MAX_CONDITION_NODES} nodes"),
-            )
+            err(rid.clone(), path, format!("condition tree exceeds {MAX_CONDITION_NODES} nodes"))
         })?;
         match cond {
             Condition::All(children) | Condition::Any(children) => {
@@ -439,11 +418,11 @@ pub(crate) fn validate_spec(spec: &RuleSpec) -> Result<(), SpecError> {
                 check_string(rid, &format!("{path}.op"), &call.op)?;
                 let mut value_budget = MAX_JSON_NODES;
                 for (k, v) in &call.args {
-                    if k == "op" {
+                    if matches!(k.as_str(), "op" | "all" | "any" | "not") {
                         return Err(err(
                             rid.clone(),
-                            format!("{path}.op"),
-                            "argument map must not contain reserved key `op`",
+                            format!("{path}.{k}"),
+                            format!("argument map must not contain reserved key `{k}`"),
                         ));
                     }
                     check_string(rid, &format!("{path}.{k}"), k)?;
@@ -491,17 +470,109 @@ fn precheck_json(text: &str) -> Result<(), SpecError> {
     use std::collections::BTreeSet;
 
     if text.len() > MAX_DOCUMENT_BYTES {
-        return Err(err(
-            None,
-            "",
-            format!("JSON document exceeds {MAX_DOCUMENT_BYTES} bytes"),
-        ));
+        return Err(err(None, "", format!("JSON document exceeds {MAX_DOCUMENT_BYTES} bytes")));
     }
 
     struct Scanner<'a> {
         bytes: &'a [u8],
         pos: usize,
         nodes: usize,
+    }
+
+    fn scan_string_at(bytes: &[u8], pos: &mut usize) -> Option<String> {
+        if bytes.get(*pos) != Some(&b'"') {
+            return None;
+        }
+        let start = *pos;
+        *pos += 1;
+        while *pos < bytes.len() {
+            match bytes[*pos] {
+                b'\\' => *pos += 2,
+                b'"' => {
+                    *pos += 1;
+                    return serde_json::from_slice::<String>(&bytes[start..*pos]).ok();
+                }
+                _ => *pos += 1,
+            }
+        }
+        None
+    }
+
+    fn skip_ws_at(bytes: &[u8], pos: &mut usize) {
+        while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\r' | b'\n') {
+            *pos += 1;
+        }
+    }
+
+    /// Leniently skips one JSON value (string / balanced brackets / literal).
+    fn skip_value_at(bytes: &[u8], pos: &mut usize) -> Option<()> {
+        skip_ws_at(bytes, pos);
+        match bytes.get(*pos) {
+            Some(b'"') => scan_string_at(bytes, pos).map(|_| ()),
+            Some(b'{') | Some(b'[') => {
+                let mut depth = 0usize;
+                while *pos < bytes.len() {
+                    match bytes[*pos] {
+                        b'"' => {
+                            scan_string_at(bytes, pos)?;
+                        }
+                        b'{' | b'[' => {
+                            depth += 1;
+                            *pos += 1;
+                        }
+                        b'}' | b']' => {
+                            depth -= 1;
+                            *pos += 1;
+                            if depth == 0 {
+                                return Some(());
+                            }
+                        }
+                        _ => *pos += 1,
+                    }
+                }
+                None
+            }
+            Some(_) => {
+                while *pos < bytes.len()
+                    && !matches!(bytes[*pos], b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']')
+                {
+                    *pos += 1;
+                }
+                Some(())
+            }
+            None => None,
+        }
+    }
+
+    /// Best-effort recovery of a rule object's `id` member for error
+    /// attribution when scanning failed before the member was reached.
+    /// Key order is insignificant in JSON, so attribution must not depend
+    /// on `id` appearing first. Returns `None` unless a well-formed
+    /// `"id": "<string>"` member is found within the object at `start`.
+    fn recover_rule_id(bytes: &[u8], start: usize) -> Option<String> {
+        let mut pos = start + 1;
+        for _ in 0..4096 {
+            skip_ws_at(bytes, &mut pos);
+            match bytes.get(pos) {
+                Some(b'"') => {
+                    let key = scan_string_at(bytes, &mut pos)?;
+                    skip_ws_at(bytes, &mut pos);
+                    if bytes.get(pos) != Some(&b':') {
+                        return None;
+                    }
+                    pos += 1;
+                    skip_ws_at(bytes, &mut pos);
+                    if key == "id" {
+                        let value = scan_string_at(bytes, &mut pos)?;
+                        return value.chars().count().le(&MAX_ID_LEN).then_some(value);
+                    }
+                    skip_value_at(bytes, &mut pos)?;
+                }
+                Some(b',') => pos += 1,
+                _ => return None,
+            }
+        }
+        None
     }
 
     impl<'a> Scanner<'a> {
@@ -542,21 +613,14 @@ fn precheck_json(text: &str) -> Result<(), SpecError> {
 
         fn scan_value(&mut self, path: &str, depth: usize) -> Result<(), SpecError> {
             if depth >= MAX_JSON_DEPTH {
-                return Err(err(
-                    None,
-                    path,
-                    format!("JSON nesting exceeds {MAX_JSON_DEPTH}"),
-                ));
+                return Err(err(None, path, format!("JSON nesting exceeds {MAX_JSON_DEPTH}")));
             }
-            self.nodes = self.nodes.checked_add(1).ok_or_else(|| {
-                err(None, path, format!("JSON exceeds {MAX_JSON_NODES} nodes"))
-            })?;
+            self.nodes = self
+                .nodes
+                .checked_add(1)
+                .ok_or_else(|| err(None, path, format!("JSON exceeds {MAX_JSON_NODES} nodes")))?;
             if self.nodes > MAX_JSON_NODES {
-                return Err(err(
-                    None,
-                    path,
-                    format!("JSON exceeds {MAX_JSON_NODES} nodes"),
-                ));
+                return Err(err(None, path, format!("JSON exceeds {MAX_JSON_NODES} nodes")));
             }
             self.skip_ws();
             let Some(&b) = self.bytes.get(self.pos) else {
@@ -564,34 +628,62 @@ fn precheck_json(text: &str) -> Result<(), SpecError> {
             };
             match b {
                 b'{' => {
+                    let object_start = self.pos;
                     self.pos += 1;
                     self.skip_ws();
                     if self.bytes.get(self.pos) == Some(&b'}') {
                         self.pos += 1;
                         return Ok(());
                     }
+                    let is_rule_root = depth == 0 || (depth == 1 && path.starts_with('['));
                     let mut keys = BTreeSet::new();
+                    let mut rule_id: Option<String> = None;
+                    // Attach the rule id captured so far — or, when the error
+                    // precedes the `id` member, recovered by a lenient scan of
+                    // this object — so attribution does not depend on key
+                    // order.
+                    let attach = |e: SpecError, captured: &Option<String>| {
+                        if e.rule_id.is_some() {
+                            return e;
+                        }
+                        let mut e = e;
+                        e.rule_id = captured.clone().or_else(|| {
+                            if is_rule_root {
+                                recover_rule_id(self.bytes, object_start)
+                            } else {
+                                None
+                            }
+                        });
+                        e
+                    };
                     loop {
                         self.skip_ws();
-                        let key = self.parse_string_raw(path)?;
-                        let child_path = if path.is_empty() {
-                            key.clone()
-                        } else {
-                            format!("{path}.{key}")
-                        };
+                        let key = self.parse_string_raw(path).map_err(|e| attach(e, &rule_id))?;
+                        let child_path =
+                            if path.is_empty() { key.clone() } else { format!("{path}.{key}") };
                         if !keys.insert(key.clone()) {
-                            return Err(err(
-                                None,
-                                child_path,
-                                format!("duplicate JSON object key `{key}`"),
+                            return Err(attach(
+                                err(None, child_path, format!("duplicate JSON object key `{key}`")),
+                                &rule_id,
                             ));
                         }
                         self.skip_ws();
                         if self.bytes.get(self.pos) != Some(&b':') {
-                            return Err(err(None, child_path, "invalid JSON: expected `:`"));
+                            return Err(attach(
+                                err(None, child_path, "invalid JSON: expected `:`"),
+                                &rule_id,
+                            ));
                         }
                         self.pos += 1;
-                        self.scan_value(&child_path, depth + 1)?;
+                        self.skip_ws();
+                        let start = self.pos;
+                        self.scan_value(&child_path, depth + 1).map_err(|e| attach(e, &rule_id))?;
+                        if key == "id" && is_rule_root {
+                            rule_id =
+                                serde_json::from_slice::<String>(&self.bytes[start..self.pos])
+                                    .ok()
+                                    .filter(|s| s.chars().count() <= MAX_ID_LEN);
+                        }
                         self.skip_ws();
                         match self.bytes.get(self.pos) {
                             Some(b',') => self.pos += 1,
@@ -599,7 +691,12 @@ fn precheck_json(text: &str) -> Result<(), SpecError> {
                                 self.pos += 1;
                                 return Ok(());
                             }
-                            _ => return Err(err(None, path, "invalid JSON: expected `,` or `}`")),
+                            _ => {
+                                return Err(attach(
+                                    err(None, path, "invalid JSON: expected `,` or `}`"),
+                                    &rule_id,
+                                ))
+                            }
                         }
                     }
                 }
@@ -631,7 +728,8 @@ fn precheck_json(text: &str) -> Result<(), SpecError> {
                     Ok(())
                 }
                 _ => {
-                    // Number, boolean, or null; let serde_json validate exact syntax.
+                    // Number, boolean, or null; let serde_json validate exact
+                    // syntax.
                     while self.pos < self.bytes.len()
                         && !matches!(
                             self.bytes[self.pos],
@@ -658,9 +756,7 @@ fn precheck_json(text: &str) -> Result<(), SpecError> {
 impl RuleSpec {
     /// Parses and validates one rule from its JSON value.
     pub fn from_json_value(value: &Value) -> Result<Self, SpecError> {
-        let obj = value
-            .as_object()
-            .ok_or_else(|| err(None, "", "rule must be an object"))?;
+        let obj = value.as_object().ok_or_else(|| err(None, "", "rule must be an object"))?;
         // Identify the rule early (only when within MAX_ID_LEN) so later
         // errors carry its id without cloning an oversized string.
         let rule_id = obj
@@ -671,19 +767,16 @@ impl RuleSpec {
         let rid = &rule_id;
         for key in obj.keys() {
             if !RULE_FIELDS.contains(&key.as_str()) {
-                let shown = if key.chars().count() > MAX_ID_LEN {
-                    "<oversized>"
-                } else {
-                    key.as_str()
-                };
+                let shown =
+                    if key.chars().count() > MAX_ID_LEN { "<oversized>" } else { key.as_str() };
                 return Err(err(rid.clone(), shown, "unknown rule field"));
             }
         }
         let v = match obj.get("v") {
             None => return Err(err(rid.clone(), "v", "missing `v`")),
-            Some(Value::Number(n)) => n.as_u64().ok_or_else(|| {
-                err(rid.clone(), "v", "`v` must be a positive integer")
-            })?,
+            Some(Value::Number(n)) => {
+                n.as_u64().ok_or_else(|| err(rid.clone(), "v", "`v` must be a positive integer"))?
+            }
             Some(_) => return Err(err(rid.clone(), "v", "`v` must be an integer")),
         };
         if v != u64::from(SPEC_VERSION) {
@@ -698,11 +791,7 @@ impl RuleSpec {
             return Err(err(rid.clone(), "id", "`id` must not be empty"));
         }
         if id.chars().count() > MAX_ID_LEN {
-            return Err(err(
-                None,
-                "id",
-                format!("`id` exceeds {MAX_ID_LEN} characters"),
-            ));
+            return Err(err(None, "id", format!("`id` exceeds {MAX_ID_LEN} characters")));
         }
         let id = id.to_owned();
         let rid = &Some(id.clone());
@@ -711,35 +800,33 @@ impl RuleSpec {
             return Err(err(rid.clone(), "on", "`on` must not be empty"));
         }
         if on.chars().count() > MAX_ID_LEN {
-            return Err(err(
-                rid.clone(),
-                "on",
-                format!("`on` exceeds {MAX_ID_LEN} characters"),
-            ));
+            return Err(err(rid.clone(), "on", format!("`on` exceeds {MAX_ID_LEN} characters")));
         }
         let on = on.to_owned();
         let priority = match obj.get("priority") {
             None => DEFAULT_PRIORITY,
-            Some(Value::Number(n)) => n.as_i64().ok_or_else(|| {
-                err(rid.clone(), "priority", "`priority` must be an integer")
-            })?,
+            Some(Value::Number(n)) => n
+                .as_i64()
+                .ok_or_else(|| err(rid.clone(), "priority", "`priority` must be an integer"))?,
             Some(_) => return Err(err(rid.clone(), "priority", "`priority` must be an integer")),
         };
         let flow = match obj.get("flow") {
             None => Flow::Continue,
             Some(Value::String(s)) => Flow::from_name(s).ok_or_else(|| {
-                err(rid.clone(), "flow", format!("unknown flow `{s}`, expected `continue` or `stop`"))
+                err(
+                    rid.clone(),
+                    "flow",
+                    format!("unknown flow `{s}`, expected `continue` or `stop`"),
+                )
             })?,
             Some(_) => return Err(err(rid.clone(), "flow", "`flow` must be a string")),
         };
-        let when_value = obj
-            .get("when")
-            .ok_or_else(|| err(rid.clone(), "when", "missing `when`"))?;
+        let when_value =
+            obj.get("when").ok_or_else(|| err(rid.clone(), "when", "missing `when`"))?;
         let mut budget = MAX_CONDITION_NODES;
         let when = parse_condition(when_value, rid, "when", 0, &mut budget)?;
-        let then_value = obj
-            .get("then")
-            .ok_or_else(|| err(rid.clone(), "then", "missing `then`"))?;
+        let then_value =
+            obj.get("then").ok_or_else(|| err(rid.clone(), "then", "missing `then`"))?;
         let then_items = then_value
             .as_array()
             .ok_or_else(|| err(rid.clone(), "then", "`then` must be an array"))?;
@@ -747,11 +834,7 @@ impl RuleSpec {
             return Err(err(rid.clone(), "then", "`then` must not be empty"));
         }
         if then_items.len() > MAX_ACTIONS {
-            return Err(err(
-                rid.clone(),
-                "then",
-                format!("rule exceeds {MAX_ACTIONS} actions"),
-            ));
+            return Err(err(rid.clone(), "then", format!("rule exceeds {MAX_ACTIONS} actions")));
         }
         let mut then = Vec::with_capacity(then_items.len());
         for (index, item) in then_items.iter().enumerate() {
@@ -763,8 +846,8 @@ impl RuleSpec {
     /// Parses and validates one rule from JSON text.
     pub fn from_json_str(text: &str) -> Result<Self, SpecError> {
         precheck_json(text)?;
-        let value: Value = serde_json::from_str(text)
-            .map_err(|e| err(None, "", format!("invalid JSON: {e}")))?;
+        let value: Value =
+            serde_json::from_str(text).map_err(|e| err(None, "", format!("invalid JSON: {e}")))?;
         Self::from_json_value(&value)
     }
 
@@ -778,10 +861,7 @@ impl RuleSpec {
         obj.insert("priority".into(), Value::from(self.priority));
         obj.insert("flow".into(), Value::String(self.flow.name().into()));
         obj.insert("when".into(), condition_to_json(&self.when));
-        obj.insert(
-            "then".into(),
-            Value::Array(self.then.iter().map(op_to_json).collect()),
-        );
+        obj.insert("then".into(), Value::Array(self.then.iter().map(op_to_json).collect()));
         Value::Object(obj)
     }
 
@@ -834,22 +914,27 @@ pub fn parse_rule_set_json(text: &str) -> Result<Vec<RuleSpec>, SpecError> {
     use std::collections::BTreeSet;
 
     precheck_json(text)?;
-    let value: Value = serde_json::from_str(text)
-        .map_err(|e| err(None, "", format!("invalid JSON: {e}")))?;
-    let items = value
-        .as_array()
-        .ok_or_else(|| err(None, "", "rule set must be a JSON array"))?;
+    let value: Value =
+        serde_json::from_str(text).map_err(|e| err(None, "", format!("invalid JSON: {e}")))?;
+    let items = value.as_array().ok_or_else(|| err(None, "", "rule set must be a JSON array"))?;
     if items.len() > MAX_RULES {
-        return Err(err(
-            None,
-            "",
-            format!("rule set exceeds {MAX_RULES} rules"),
-        ));
+        return Err(err(None, "", format!("rule set exceeds {MAX_RULES} rules")));
     }
     let mut specs = Vec::with_capacity(items.len());
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for (index, item) in items.iter().enumerate() {
-        let spec = RuleSpec::from_json_value(item)?;
+        // Semantic errors carry the `rules[i]` prefix, matching the paths
+        // precheck and duplicate-id errors already produce for sets.
+        let spec = RuleSpec::from_json_value(item).map_err(|mut e| {
+            e.path = if e.path.starts_with('[') {
+                format!("rules[{index}]{}", e.path)
+            } else if e.path.is_empty() {
+                format!("rules[{index}]")
+            } else {
+                format!("rules[{index}].{}", e.path)
+            };
+            e
+        })?;
         if !seen.insert(spec.id.clone()) {
             return Err(err(
                 Some(spec.id.clone()),

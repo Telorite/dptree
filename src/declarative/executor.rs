@@ -16,7 +16,11 @@
 //! `await`; each rule sees the state committed by its predecessors
 //! because commits happen between dispatches.
 
-use std::{future::Future, ops::ControlFlow, sync::{Arc, Mutex}};
+use std::{
+    future::Future,
+    ops::ControlFlow,
+    sync::{Arc, Mutex},
+};
 
 use crate::di::DependencyMap;
 
@@ -24,6 +28,23 @@ use super::{
     compile::{CompiledRule, EvalError, TraceEntry, TraceSink},
     spec::Flow,
 };
+
+impl<A: 'static, E: 'static> CompiledRule<A, E> {
+    /// Dispatch one indexed rule with a private trace sink. Allows hosts to
+    /// refresh scoped dependencies between rules and retry a conflicting read.
+    pub async fn evaluate(
+        &self,
+        mut deps: DependencyMap,
+    ) -> (Result<Option<Vec<A>>, EvalError<E>>, Vec<TraceEntry>) {
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        deps.insert(TraceSink(Arc::clone(&sink)));
+        let outcome = match self.handler().dispatch(deps).await {
+            ControlFlow::Continue(_) => Ok(None),
+            ControlFlow::Break(result) => result.map(Some),
+        };
+        (outcome, take_trace(&sink))
+    }
+}
 
 /// Immutable set of compiled rules, sorted by (priority, rule id).
 #[derive(Clone)]
@@ -86,15 +107,10 @@ impl<A: 'static, E: 'static> RuleSet<A, E> {
                 continue;
             }
 
-            let sink = Arc::new(Mutex::new(Vec::<TraceEntry>::new()));
-            let mut rule_deps = deps.clone();
-            rule_deps.insert(TraceSink(Arc::clone(&sink)));
-
-            let handler = rule.handler();
-            let (status, trace) = match handler.dispatch(rule_deps).await {
-                ControlFlow::Continue(_) => (OutcomeStatus::Miss, take_trace(&sink)),
-                ControlFlow::Break(Ok(plan)) => {
-                    let trace = take_trace(&sink);
+            let (result, trace) = rule.evaluate(deps.clone()).await;
+            let (status, trace) = match result {
+                Ok(None) => (OutcomeStatus::Miss, trace),
+                Ok(Some(plan)) => {
                     let committed_plan = plan.clone();
                     match commit(plan, rule).await {
                         Ok(()) => (OutcomeStatus::Committed(committed_plan), trace),
@@ -113,20 +129,21 @@ impl<A: 'static, E: 'static> RuleSet<A, E> {
                         }
                     }
                 }
-                ControlFlow::Break(Err(error)) => {
-                    (OutcomeStatus::Error(error), take_trace(&sink))
+                Err(error) => {
+                    report.halted = matches!(error.kind, super::EvalErrorKind::System(_));
+                    (OutcomeStatus::Error(error), trace)
                 }
             };
 
-            let stop_after = rule.flow() == Flow::Stop
-                && matches!(status, OutcomeStatus::Committed(_));
+            let stop_after =
+                rule.flow() == Flow::Stop && matches!(status, OutcomeStatus::Committed(_));
             report.outcomes.push(RuleOutcome {
                 rule_id: rule.id().to_owned(),
                 flow: rule.flow(),
                 status,
                 trace,
             });
-            if stop_after {
+            if stop_after || report.halted {
                 break;
             }
         }
@@ -136,10 +153,7 @@ impl<A: 'static, E: 'static> RuleSet<A, E> {
 }
 
 fn take_trace(sink: &Arc<Mutex<Vec<TraceEntry>>>) -> Vec<TraceEntry> {
-    sink.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .drain(..)
-        .collect()
+    sink.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect()
 }
 
 /// How a commit callback may refuse a plan.

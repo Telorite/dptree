@@ -21,8 +21,8 @@ use std::{
 use serde_json::{Map, Value};
 
 use crate::{
-    Handler, HandlerDescription, HandlerSignature, Type, TypeCheckError,
-    description::Unspecified, di::DependencyMap, from_fn_with_description, try_type_check,
+    description::Unspecified, di::DependencyMap, from_fn_with_description, try_type_check, Handler,
+    HandlerDescription, HandlerSignature, Type, TypeCheckError,
 };
 
 use super::spec::{Condition, Flow, RuleSpec, SpecError};
@@ -73,6 +73,8 @@ impl Ref {
 /// operation sits, so argument errors carry rule id and path.
 #[derive(Clone, Debug)]
 pub struct PublishCtx {
+    /// Event subscription of the containing rule.
+    pub on: String,
     /// Rule being compiled.
     pub rule_id: String,
     /// Dotted path of the operation node, e.g. `when.all[1]`.
@@ -106,6 +108,9 @@ pub struct FactoryMeta {
     pub di_requirements: Vec<Type>,
     /// Argument fields allowed to hold `$references`.
     pub ref_fields: Vec<String>,
+    /// Optional closed argument and subscription sets. Factories still validate
+    /// values.
+    pub schema: Option<(&'static [&'static str], &'static [&'static str])>,
 }
 
 impl FactoryMeta {
@@ -115,7 +120,20 @@ impl FactoryMeta {
             description: description.into(),
             di_requirements: Vec::new(),
             ref_fields: Vec::new(),
+            schema: None,
         }
+    }
+
+    /// Declare allowed fields and events. An empty event list accepts any
+    /// event — pass the intended event set explicitly when the operation
+    /// is event-scoped; there is no "no events" form.
+    pub fn schema(
+        mut self,
+        fields: &'static [&'static str],
+        events: &'static [&'static str],
+    ) -> Self {
+        self.schema = Some((fields, events));
+        self
     }
 
     /// Adds a required DI type.
@@ -146,8 +164,7 @@ pub mod args {
         ctx: &PublishCtx,
         field: &str,
     ) -> Result<&'a Value, SpecError> {
-        args.get(field)
-            .ok_or_else(|| ctx.err(field, format!("missing `{field}`")))
+        args.get(field).ok_or_else(|| ctx.err(field, format!("missing `{field}`")))
     }
 
     /// Rejects argument fields the factory does not declare.
@@ -177,6 +194,12 @@ pub mod args {
         ctx: &PublishCtx,
         meta: &FactoryMeta,
     ) -> Result<(), SpecError> {
+        if let Some((fields, events)) = meta.schema {
+            no_unknown(args, ctx, fields)?;
+            if !events.is_empty() && !events.contains(&ctx.on.as_str()) {
+                return Err(ctx.err("op", "unavailable on this event"));
+            }
+        }
         fn scan_string(
             ctx: &PublishCtx,
             path: &str,
@@ -201,10 +224,9 @@ pub mod args {
                         let reference = &text[i..j];
                         match (Ref::parse(reference), allows_ref) {
                             (None, true) => {
-                                return Err(ctx.err(
-                                    path,
-                                    format!("unknown reference `{reference}`"),
-                                ));
+                                return Err(
+                                    ctx.err(path, format!("unknown reference `{reference}`"))
+                                );
                             }
                             (Some(_), false) => {
                                 return Err(ctx.err(
@@ -275,13 +297,14 @@ pub mod args {
         match value(args, ctx, field)? {
             Value::Array(items) => {
                 let mut out = Vec::with_capacity(items.len());
-                for item in items {
+                for (index, item) in items.iter().enumerate() {
                     match item {
                         Value::String(s) => out.push(s.clone()),
                         _ => {
-                            return Err(
-                                ctx.err(field, format!("`{field}` must contain only strings"))
-                            )
+                            return Err(ctx.err(
+                                &format!("{field}[{index}]"),
+                                format!("`{field}[{index}]` must be a string"),
+                            ))
                         }
                     }
                 }
@@ -298,9 +321,9 @@ pub mod args {
         field: &str,
     ) -> Result<i64, SpecError> {
         match value(args, ctx, field)? {
-            Value::Number(n) => n
-                .as_i64()
-                .ok_or_else(|| ctx.err(field, format!("`{field}` must be an integer"))),
+            Value::Number(n) => n.as_i64().ok_or_else(|| {
+                ctx.err(field, format!("`{field}` must be an integer in i64 range"))
+            }),
             _ => Err(ctx.err(field, format!("`{field}` must be an integer"))),
         }
     }
@@ -313,14 +336,30 @@ pub mod args {
         if let Some(reference) = Ref::parse(text) {
             return RefOrLiteral::Ref(reference);
         }
-        let bytes = text.as_bytes();
-        let has_reference = bytes
-            .windows(2)
-            .any(|pair| pair[0] == b'$' && pair[1].is_ascii_alphabetic());
-        if has_reference {
-            RefOrLiteral::Template(text.to_owned())
+        let mut rest = text;
+        let mut prefix = String::new();
+        let mut segments = Vec::new();
+        while let Some((head, tail)) = rest.split_once('$') {
+            prefix.push_str(head);
+            if let Some(after) = tail.strip_prefix('$') {
+                prefix.push('$');
+                rest = after;
+                continue;
+            }
+            let len = tail.bytes().take_while(|c| c.is_ascii_alphanumeric() || *c == b'_').count();
+            if let Some(reference) = Ref::parse(&format!("${}", &tail[..len])) {
+                segments.push((std::mem::take(&mut prefix), reference));
+                rest = &tail[len..];
+            } else {
+                prefix.push('$');
+                rest = tail;
+            }
+        }
+        prefix.push_str(rest);
+        if segments.is_empty() {
+            RefOrLiteral::Literal(prefix)
         } else {
-            RefOrLiteral::Literal(text.to_owned())
+            RefOrLiteral::Template { segments, suffix: prefix }
         }
     }
 }
@@ -332,7 +371,13 @@ pub enum RefOrLiteral {
     Ref(Ref),
     /// A template with embedded `$references` (e.g. `faq/$topic`),
     /// substituted per event by the consuming factory.
-    Template(String),
+    Template {
+        /// Literal preceding each reference, with dollar escapes already
+        /// resolved.
+        segments: Vec<(String, Ref)>,
+        /// Text after the last reference.
+        suffix: String,
+    },
     /// A literal string captured at publication.
     Literal(String),
 }
@@ -347,37 +392,13 @@ impl RefOrLiteral {
         match self {
             RefOrLiteral::Literal(s) => Ok(s.clone()),
             RefOrLiteral::Ref(reference) => resolve_ref(reference),
-            RefOrLiteral::Template(template) => {
-                let mut out = String::with_capacity(template.len());
-                let bytes = template.as_bytes();
-                let mut i = 0;
-                while i < bytes.len() {
-                    if bytes[i] == b'$' && i + 1 < bytes.len() {
-                        if bytes[i + 1] == b'$' {
-                            out.push('$');
-                            i += 2;
-                            continue;
-                        }
-                        if bytes[i + 1].is_ascii_alphabetic() {
-                            let mut j = i + 1;
-                            while j < bytes.len()
-                                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
-                            {
-                                j += 1;
-                            }
-                            if let Some(reference) = Ref::parse(&template[i..j]) {
-                                out.push_str(&resolve_ref(&reference)?);
-                            } else {
-                                out.push_str(&template[i..j]);
-                            }
-                            i = j;
-                            continue;
-                        }
-                    }
-                    let ch = template[i..].chars().next().expect("valid utf-8 boundary");
-                    out.push(ch);
-                    i += ch.len_utf8();
+            RefOrLiteral::Template { segments, suffix } => {
+                let mut out = String::new();
+                for (prefix, reference) in segments {
+                    out.push_str(prefix);
+                    out.push_str(&resolve_ref(reference)?);
                 }
+                out.push_str(suffix);
                 Ok(out)
             }
         }
@@ -397,6 +418,8 @@ pub struct EvalError<E> {
 /// Kinds of evaluation failure.
 #[derive(Clone, Debug)]
 pub enum EvalErrorKind<E> {
+    /// An infrastructure read failed; further rules must not run.
+    System(E),
     /// A predicate factory closure failed.
     Predicate(E),
     /// An action factory closure failed.
@@ -408,6 +431,7 @@ pub enum EvalErrorKind<E> {
 impl<E: std::fmt::Display> std::fmt::Display for EvalError<E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.kind {
+            EvalErrorKind::System(e) => write!(f, "at {}: system error: {}", self.path, e),
             EvalErrorKind::Predicate(e) => write!(f, "at {}: predicate error: {}", self.path, e),
             EvalErrorKind::Action(index, e) => {
                 write!(f, "at {}: action {index} error: {}", self.path, e)
@@ -449,15 +473,22 @@ pub enum TraceOutcome {
     Skipped,
 }
 
+#[derive(Clone)]
 pub(crate) struct TraceSink(pub Arc<Mutex<Vec<TraceEntry>>>);
 
+impl TraceSink {
+    // Locked per push, never across predicate evaluation: a predicate that
+    // (re-entrantly) dispatches with the same deps cannot deadlock.
+    fn push(&self, entry: TraceEntry) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(entry);
+    }
+}
+
 /// A compiled predicate: reads the environment, never mutates it.
-pub type Predicate<E> =
-    Arc<dyn Fn(&DependencyMap) -> Result<bool, EvalError<E>> + Send + Sync>;
+pub type Predicate<E> = Arc<dyn Fn(&DependencyMap) -> Result<bool, EvalError<E>> + Send + Sync>;
 
 /// A compiled action: produces one element of the plan.
-pub type ActionFn<A, E> =
-    Arc<dyn Fn(&DependencyMap) -> Result<A, EvalError<E>> + Send + Sync>;
+pub type ActionFn<A, E> = Arc<dyn Fn(&DependencyMap) -> Result<A, EvalError<E>> + Send + Sync>;
 
 /// Factory for one named predicate operation.
 pub trait PredicateFactory<E>: Send + Sync {
@@ -492,13 +523,16 @@ pub struct OpInfo {
     pub description: String,
     /// Declared DI requirements.
     pub di_requirements: Vec<Type>,
+    /// Argument fields allowed to hold `$references`.
+    pub ref_fields: Vec<String>,
+    /// Closed `(fields, events)` schema, when declared. An empty event
+    /// list means "any event" (see [`FactoryMeta::schema`]).
+    pub schema: Option<(&'static [&'static str], &'static [&'static str])>,
 }
 
 struct FnPredicateFactory<E, F>
 where
-    F: Fn(&Map<String, Value>, &PublishCtx) -> Result<Predicate<E>, SpecError>
-        + Send
-        + Sync,
+    F: Fn(&Map<String, Value>, &PublishCtx) -> Result<Predicate<E>, SpecError> + Send + Sync,
 {
     meta: FactoryMeta,
     compile: F,
@@ -506,9 +540,7 @@ where
 
 impl<E, F> PredicateFactory<E> for FnPredicateFactory<E, F>
 where
-    F: Fn(&Map<String, Value>, &PublishCtx) -> Result<Predicate<E>, SpecError>
-        + Send
-        + Sync,
+    F: Fn(&Map<String, Value>, &PublishCtx) -> Result<Predicate<E>, SpecError> + Send + Sync,
 {
     fn meta(&self) -> &FactoryMeta {
         &self.meta
@@ -524,9 +556,7 @@ where
 
 struct FnActionFactory<A, E, F>
 where
-    F: Fn(&Map<String, Value>, &PublishCtx) -> Result<ActionFn<A, E>, SpecError>
-        + Send
-        + Sync,
+    F: Fn(&Map<String, Value>, &PublishCtx) -> Result<ActionFn<A, E>, SpecError> + Send + Sync,
 {
     meta: FactoryMeta,
     compile: F,
@@ -534,9 +564,7 @@ where
 
 impl<A, E, F> ActionFactory<A, E> for FnActionFactory<A, E, F>
 where
-    F: Fn(&Map<String, Value>, &PublishCtx) -> Result<ActionFn<A, E>, SpecError>
-        + Send
-        + Sync,
+    F: Fn(&Map<String, Value>, &PublishCtx) -> Result<ActionFn<A, E>, SpecError> + Send + Sync,
 {
     fn meta(&self) -> &FactoryMeta {
         &self.meta
@@ -551,26 +579,20 @@ where
 }
 
 enum CompiledCondition<E> {
-    All(Vec<(String, CompiledCondition<E>)>),
-    Any(Vec<(String, CompiledCondition<E>)>),
-    Not {
-        path: String,
-        child: Box<CompiledCondition<E>>,
-    },
-    Leaf {
-        path: String,
-        op: String,
-        predicate: Predicate<E>,
-    },
+    All(String, Vec<(String, CompiledCondition<E>)>),
+    Any(String, Vec<(String, CompiledCondition<E>)>),
+    Not { path: String, child: Box<CompiledCondition<E>> },
+    Leaf { path: String, op: String, predicate: Predicate<E> },
 }
 
 impl<E> CompiledCondition<E> {
-    fn eval(
-        &self,
-        deps: &DependencyMap,
-        mut trace: Option<&mut Vec<TraceEntry>>,
-    ) -> Result<bool, EvalError<E>> {
-        match self {
+    fn eval(&self, deps: &DependencyMap, trace: Option<&TraceSink>) -> Result<bool, EvalError<E>> {
+        let group = match self {
+            Self::All(path, _) => Some((path, "all")),
+            Self::Any(path, _) => Some((path, "any")),
+            _ => None,
+        };
+        let result = (|| match self {
             CompiledCondition::Leaf { path, op, predicate } => {
                 let result = predicate(deps).map_err(|mut error| {
                     if error.path.is_empty() {
@@ -578,8 +600,8 @@ impl<E> CompiledCondition<E> {
                     }
                     error
                 });
-                if let Some(entries) = trace.as_mut() {
-                    entries.push(TraceEntry {
+                if let Some(sink) = trace {
+                    sink.push(TraceEntry {
                         path: path.clone(),
                         op: Some(op.clone()),
                         outcome: match &result {
@@ -592,38 +614,32 @@ impl<E> CompiledCondition<E> {
                 }
                 result
             }
-            CompiledCondition::All(children) => {
+            CompiledCondition::All(_, children) => {
                 for (index, (_path, child)) in children.iter().enumerate() {
-                    match match trace.as_mut() {
-                        Some(entries) => child.eval(deps, Some(entries)),
-                        None => child.eval(deps, None),
-                    } {
+                    match child.eval(deps, trace) {
                         Ok(true) => {}
                         Ok(false) => {
-                            skip_rest(&mut trace, children, index + 1, "all short-circuited on false");
+                            skip_rest(trace, children, index + 1, "all short-circuited on false");
                             return Ok(false);
                         }
                         Err(error) => {
-                            skip_rest(&mut trace, children, index + 1, "all short-circuited on error");
+                            skip_rest(trace, children, index + 1, "all short-circuited on error");
                             return Err(error);
                         }
                     }
                 }
                 Ok(true)
             }
-            CompiledCondition::Any(children) => {
+            CompiledCondition::Any(_, children) => {
                 for (index, (_path, child)) in children.iter().enumerate() {
-                    match match trace.as_mut() {
-                        Some(entries) => child.eval(deps, Some(entries)),
-                        None => child.eval(deps, None),
-                    } {
+                    match child.eval(deps, trace) {
                         Ok(true) => {
-                            skip_rest(&mut trace, children, index + 1, "any short-circuited on true");
+                            skip_rest(trace, children, index + 1, "any short-circuited on true");
                             return Ok(true);
                         }
                         Ok(false) => {}
                         Err(error) => {
-                            skip_rest(&mut trace, children, index + 1, "any short-circuited on error");
+                            skip_rest(trace, children, index + 1, "any short-circuited on error");
                             return Err(error);
                         }
                     }
@@ -631,58 +647,84 @@ impl<E> CompiledCondition<E> {
                 Ok(false)
             }
             CompiledCondition::Not { path, child } => {
-                let result = match trace.as_mut() {
-                    Some(entries) => child.eval(deps, Some(entries)),
-                    None => child.eval(deps, None),
-                }
-                .map(|matched| !matched);
-                if let Some(entries) = trace.as_mut() {
-                    entries.push(TraceEntry {
+                let result = child.eval(deps, trace).map(|matched| !matched);
+                if let Some(sink) = trace {
+                    sink.push(TraceEntry {
                         path: path.clone(),
-                        op: None,
+                        op: Some("not".into()),
                         outcome: match &result {
                             Ok(true) => TraceOutcome::Pass,
                             Ok(false) => TraceOutcome::Miss,
                             Err(_) => TraceOutcome::Error,
                         },
-                        reason: Some("negated child result".to_owned()),
+                        // Only a successful negation carries this reason; an
+                        // error entry must not claim a negated result.
+                        reason: result.as_ref().ok().map(|_| "negated child result".to_owned()),
                     });
                 }
                 result
             }
+        })();
+        if let (Some((path, op)), Some(sink)) = (group, trace) {
+            sink.push(TraceEntry {
+                path: path.clone(),
+                op: Some(op.into()),
+                outcome: match result {
+                    Ok(true) => TraceOutcome::Pass,
+                    Ok(false) => TraceOutcome::Miss,
+                    Err(_) => TraceOutcome::Error,
+                },
+                reason: None,
+            });
         }
+        result
     }
 }
 
-/// Records `Skipped` for every leaf node under `children[from..]` (recursive).
-fn skip_node<E>(entries: &mut Vec<TraceEntry>, node: &CompiledCondition<E>, reason: &str) {
+/// Records `Skipped` for every node under `children[from..]` (recursive).
+/// Post-order, matching evaluated subtrees: children first, group last.
+fn skip_node<E>(sink: &TraceSink, node: &CompiledCondition<E>, reason: &str) {
     match node {
         CompiledCondition::Leaf { path, op, .. } => {
-            entries.push(TraceEntry {
+            sink.push(TraceEntry {
                 path: path.clone(),
                 op: Some(op.clone()),
                 outcome: TraceOutcome::Skipped,
                 reason: Some(reason.to_owned()),
             });
         }
-        CompiledCondition::All(children) | CompiledCondition::Any(children) => {
+        CompiledCondition::All(_, children) | CompiledCondition::Any(_, children) => {
             for (_p, child) in children {
-                skip_node(entries, child, reason);
+                skip_node(sink, child, reason);
             }
         }
-        CompiledCondition::Not { child, .. } => skip_node(entries, child, reason),
+        CompiledCondition::Not { child, .. } => skip_node(sink, child, reason),
+    }
+    let group = match node {
+        CompiledCondition::All(path, _) => Some((path, "all")),
+        CompiledCondition::Any(path, _) => Some((path, "any")),
+        CompiledCondition::Not { path, .. } => Some((path, "not")),
+        CompiledCondition::Leaf { .. } => None,
+    };
+    if let Some((path, op)) = group {
+        sink.push(TraceEntry {
+            path: path.clone(),
+            op: Some(op.into()),
+            outcome: TraceOutcome::Skipped,
+            reason: Some(reason.into()),
+        });
     }
 }
 
 fn skip_rest<E>(
-    trace: &mut Option<&mut Vec<TraceEntry>>,
+    trace: Option<&TraceSink>,
     children: &[(String, CompiledCondition<E>)],
     from: usize,
     reason: &str,
 ) {
-    let Some(entries) = trace.as_deref_mut() else { return };
+    let Some(sink) = trace else { return };
     for (_path, node) in children.iter().skip(from) {
-        skip_node(entries, node, reason);
+        skip_node(sink, node, reason);
     }
 }
 
@@ -696,6 +738,7 @@ struct CompiledAction<A, E> {
 /// miss (`Continue`), or an evaluation error (`Break(Err(..))`).
 pub struct CompiledRule<A, E> {
     spec: RuleSpec,
+    origins: Arc<BTreeMap<Type, String>>,
     condition: Arc<CompiledCondition<E>>,
     actions: Arc<[CompiledAction<A, E>]>,
     handler: Handler<'static, Result<Vec<A>, EvalError<E>>>,
@@ -705,6 +748,7 @@ impl<A, E> Clone for CompiledRule<A, E> {
     fn clone(&self) -> Self {
         CompiledRule {
             spec: self.spec.clone(),
+            origins: Arc::clone(&self.origins),
             condition: Arc::clone(&self.condition),
             actions: Arc::clone(&self.actions),
             handler: self.handler.clone(),
@@ -788,13 +832,14 @@ impl<A: 'static, E: 'static> Registry<A, E> {
                 message: format!("{kind} name must not be empty"),
             });
         }
-        if map.insert(name.to_owned(), factory).is_some() {
+        if map.contains_key(name) {
             return Err(SpecError {
                 rule_id: None,
                 path: String::new(),
                 message: format!("duplicate {kind} registration `{name}`"),
             });
         }
+        map.insert(name.to_owned(), factory);
         Ok(())
     }
 
@@ -858,6 +903,8 @@ impl<A: 'static, E: 'static> Registry<A, E> {
                 name: name.clone(),
                 description: factory.meta().description.clone(),
                 di_requirements: factory.meta().di_requirements.clone(),
+                ref_fields: factory.meta().ref_fields.clone(),
+                schema: factory.meta().schema,
             })
             .collect()
     }
@@ -870,6 +917,8 @@ impl<A: 'static, E: 'static> Registry<A, E> {
                 name: name.clone(),
                 description: factory.meta().description.clone(),
                 di_requirements: factory.meta().di_requirements.clone(),
+                ref_fields: factory.meta().ref_fields.clone(),
+                schema: factory.meta().schema,
             })
             .collect()
     }
@@ -879,7 +928,7 @@ impl<A: 'static, E: 'static> Registry<A, E> {
         condition: &Condition,
         ctx: &PublishCtx,
         path: &str,
-        requirements: &mut BTreeSet<Type>,
+        requirements: &mut BTreeMap<Type, String>,
     ) -> Result<CompiledCondition<E>, SpecError> {
         match condition {
             Condition::All(children) => {
@@ -887,46 +936,47 @@ impl<A: 'static, E: 'static> Registry<A, E> {
                 for (index, child) in children.iter().enumerate() {
                     let child_path = format!("{path}.all[{index}]");
                     let child_ctx = PublishCtx {
+                        on: ctx.on.clone(),
                         rule_id: ctx.rule_id.clone(),
                         path: child_path.clone(),
                         op: ctx.op.clone(),
                     };
-                    let node = self.compile_condition(child, &child_ctx, &child_path, requirements)?;
+                    let node =
+                        self.compile_condition(child, &child_ctx, &child_path, requirements)?;
                     compiled.push((child_path, node));
                 }
-                Ok(CompiledCondition::All(compiled))
+                Ok(CompiledCondition::All(path.into(), compiled))
             }
             Condition::Any(children) => {
                 let mut compiled = Vec::with_capacity(children.len());
                 for (index, child) in children.iter().enumerate() {
                     let child_path = format!("{path}.any[{index}]");
                     let child_ctx = PublishCtx {
+                        on: ctx.on.clone(),
                         rule_id: ctx.rule_id.clone(),
                         path: child_path.clone(),
                         op: ctx.op.clone(),
                     };
-                    let node = self.compile_condition(child, &child_ctx, &child_path, requirements)?;
+                    let node =
+                        self.compile_condition(child, &child_ctx, &child_path, requirements)?;
                     compiled.push((child_path, node));
                 }
-                Ok(CompiledCondition::Any(compiled))
+                Ok(CompiledCondition::Any(path.into(), compiled))
             }
             Condition::Not(child) => {
                 let not_path = format!("{path}.not");
                 let child_ctx = PublishCtx {
+                    on: ctx.on.clone(),
                     rule_id: ctx.rule_id.clone(),
                     path: not_path.clone(),
                     op: ctx.op.clone(),
                 };
-                let node = self.compile_condition(
-                    child,
-                    &child_ctx,
-                    &not_path,
-                    requirements,
-                )?;
+                let node = self.compile_condition(child, &child_ctx, &not_path, requirements)?;
                 Ok(CompiledCondition::Not { path: path.to_owned(), child: Box::new(node) })
             }
             Condition::Op(call) => {
                 let leaf_ctx = PublishCtx {
+                    on: ctx.on.clone(),
                     rule_id: ctx.rule_id.clone(),
                     path: path.to_owned(),
                     op: call.op.clone(),
@@ -938,7 +988,7 @@ impl<A: 'static, E: 'static> Registry<A, E> {
                 })?;
                 args::check_refs(&call.args, &leaf_ctx, factory.meta())?;
                 for ty in &factory.meta().di_requirements {
-                    requirements.insert(*ty);
+                    requirements.entry(*ty).or_insert_with(|| path.to_owned());
                 }
                 let predicate = factory.compile(&call.args, &leaf_ctx)?;
                 Ok(CompiledCondition::Leaf {
@@ -953,9 +1003,18 @@ impl<A: 'static, E: 'static> Registry<A, E> {
     /// Compiles one validated rule into a reusable handler.
     #[track_caller]
     pub fn compile_rule(&self, spec: &RuleSpec) -> Result<CompiledRule<A, E>, SpecError> {
+        self.compile_rule_at(Location::caller(), spec)
+    }
+
+    fn compile_rule_at(
+        &self,
+        caller: &'static Location<'static>,
+        spec: &RuleSpec,
+    ) -> Result<CompiledRule<A, E>, SpecError> {
         super::spec::validate_spec(spec)?;
-        let mut requirements: BTreeSet<Type> = BTreeSet::new();
+        let mut requirements = BTreeMap::new();
         let root_ctx = PublishCtx {
+            on: spec.on.clone(),
             rule_id: spec.id.clone(),
             path: "when".to_owned(),
             op: String::new(),
@@ -966,6 +1025,7 @@ impl<A: 'static, E: 'static> Registry<A, E> {
         for (index, call) in spec.then.iter().enumerate() {
             let path = format!("then[{index}]");
             let ctx = PublishCtx {
+                on: spec.on.clone(),
                 rule_id: spec.id.clone(),
                 path: path.clone(),
                 op: call.op.clone(),
@@ -977,7 +1037,7 @@ impl<A: 'static, E: 'static> Registry<A, E> {
             })?;
             args::check_refs(&call.args, &ctx, factory.meta())?;
             for ty in &factory.meta().di_requirements {
-                requirements.insert(*ty);
+                requirements.entry(*ty).or_insert_with(|| path.to_owned());
             }
             let action = factory.compile(&call.args, &ctx)?;
             actions.push(CompiledAction { path, action });
@@ -988,10 +1048,8 @@ impl<A: 'static, E: 'static> Registry<A, E> {
         let handler = {
             let condition = Arc::clone(&condition);
             let actions = Arc::clone(&actions);
-            let obligations: BTreeMap<Type, &'static Location<'static>> = requirements
-                .into_iter()
-                .map(|ty| (ty, Location::caller()))
-                .collect();
+            let obligations: BTreeMap<Type, &'static Location<'static>> =
+                requirements.keys().map(|ty| (*ty, caller)).collect();
             let signature = HandlerSignature::Other {
                 obligations,
                 guaranteed_outcomes: BTreeSet::new(),
@@ -1004,16 +1062,8 @@ impl<A: 'static, E: 'static> Registry<A, E> {
                     let condition = Arc::clone(&condition);
                     let actions = Arc::clone(&actions);
                     async move {
-                        let sink = deps.try_get::<TraceSink>().map(|sink| sink.0.clone());
-                        let matched = {
-                            let mut guard = sink
-                                .as_ref()
-                                .map(|sink| sink.lock().unwrap_or_else(|e| e.into_inner()));
-                            match guard.as_mut() {
-                                Some(entries) => condition.eval(&deps, Some(entries)),
-                                None => condition.eval(&deps, None),
-                            }
-                        };
+                        let sink = deps.try_get::<TraceSink>();
+                        let matched = condition.eval(&deps, sink.as_deref());
                         match matched {
                             Ok(false) => std::ops::ControlFlow::Continue(deps),
                             Ok(true) => {
@@ -1042,15 +1092,23 @@ impl<A: 'static, E: 'static> Registry<A, E> {
             )
         };
 
-        Ok(CompiledRule { spec: spec.clone(), condition, actions, handler })
+        Ok(CompiledRule {
+            spec: spec.clone(),
+            origins: Arc::new(requirements),
+            condition,
+            actions,
+            handler,
+        })
     }
 
     /// Compiles and sorts a whole set: priority ascending, then rule id.
     /// Duplicate ids are rejected here as well as at parse time.
+    #[track_caller]
     pub fn compile_set(
         &self,
         specs: Vec<RuleSpec>,
     ) -> Result<super::executor::RuleSet<A, E>, SpecError> {
+        let caller = Location::caller();
         if specs.len() > super::spec::MAX_RULES {
             return Err(SpecError {
                 rule_id: None,
@@ -1068,8 +1126,10 @@ impl<A: 'static, E: 'static> Registry<A, E> {
                 });
             }
         }
-        let mut rules: Vec<CompiledRule<A, E>> =
-            specs.iter().map(|spec| self.compile_rule(spec)).collect::<Result<_, _>>()?;
+        let mut rules: Vec<CompiledRule<A, E>> = specs
+            .iter()
+            .map(|spec| self.compile_rule_at(caller, spec))
+            .collect::<Result<_, _>>()?;
         rules.sort_by(|a, b| {
             a.spec.priority.cmp(&b.spec.priority).then_with(|| a.spec.id.cmp(&b.spec.id))
         });
@@ -1079,6 +1139,7 @@ impl<A: 'static, E: 'static> Registry<A, E> {
     /// Like [`Self::compile_set`], then fallibly checks every rule's
     /// declared DI requirements against `container`/`assumptions`;
     /// publication is rejected on the first missing dependency.
+    #[track_caller]
     pub fn compile_set_checked(
         &self,
         specs: Vec<RuleSpec>,
@@ -1087,13 +1148,29 @@ impl<A: 'static, E: 'static> Registry<A, E> {
     ) -> Result<super::executor::RuleSet<A, E>, SpecError> {
         let set = self.compile_set(specs)?;
         for rule in set.rules() {
-            rule.check_requirements(container, assumptions).map_err(|error| SpecError {
-                rule_id: Some(rule.id().to_owned()),
-                path: String::new(),
-                message: format!("unmet dependencies: {error}"),
+            rule.check_requirements(container, assumptions).map_err(|error| {
+                // Name every missing dependency with its origin path, so a
+                // multi-missing report does not point at one arbitrary dep.
+                let origins: Vec<String> = error
+                    .missing
+                    .iter()
+                    .map(|ty| {
+                        let origin = rule.origins.get(ty).map(String::as_str).unwrap_or("when");
+                        format!("{} (from {origin})", ty.name)
+                    })
+                    .collect();
+                SpecError {
+                    rule_id: Some(rule.id().to_owned()),
+                    path: error
+                        .missing
+                        .iter()
+                        .find_map(|ty| rule.origins.get(ty))
+                        .cloned()
+                        .unwrap_or_else(|| "when".into()),
+                    message: format!("unmet dependencies: {}", origins.join(", ")),
+                }
             })?;
         }
         Ok(set)
     }
 }
-

@@ -18,19 +18,20 @@
 //! to the consumer; with feature `hot-reload` a `RuleSet` snapshot can be
 //! published through a reloadable route by keeping the executor side
 //! behind a `ReloadHandle` whose generations wrap `RuleSet` clones.
+//!
+//! Factories and compiled closures are `Send + Sync` (unlike the core
+//! handler contract, which on `wasm32-unknown-unknown` also admits local
+//! non-`Send` callbacks): a wasm consumer cannot register a factory
+//! capturing `Rc`/`RefCell` state.
 
 pub mod compile;
 pub mod executor;
 pub mod spec;
 
 pub use compile::{
-    ActionFactory, ActionFn, CompiledRule, EvalError, EvalErrorKind, FactoryMeta, OpInfo,
-    Predicate, PredicateFactory, PublishCtx, Ref, RefOrLiteral, Registry, TraceEntry,
-    TraceOutcome, args, di_type,
+    args, di_type, ActionFactory, ActionFn, CompiledRule, EvalError, EvalErrorKind, FactoryMeta,
+    OpInfo, Predicate, PredicateFactory, PublishCtx, Ref, RefOrLiteral, Registry, TraceEntry,
+    TraceOutcome,
 };
-pub use executor::{
-    CommitError, ExecutionReport, OutcomeStatus, RuleOutcome, RuleSet,
-};
-pub use spec::{
-    ActionCall, Condition, Flow, OpCall, RuleSpec, SpecError, parse_rule_set_json,
-};
+pub use executor::{CommitError, ExecutionReport, OutcomeStatus, RuleOutcome, RuleSet};
+pub use spec::{parse_rule_set_json, ActionCall, Condition, Flow, OpCall, RuleSpec, SpecError};
