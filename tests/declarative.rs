@@ -8,10 +8,11 @@ use std::{
 };
 
 use dptree::{
-    Type,
+    HandlerSignature, Type,
     declarative::{
-        CommitError, EvalError, EvalErrorKind, FactoryMeta, OutcomeStatus, Predicate, Ref,
-        RefOrLiteral, Registry, SpecError, TraceOutcome, args, di_type, parse_rule_set_json,
+        CommitError, Condition, EvalError, EvalErrorKind, FactoryMeta, Flow, OutcomeStatus,
+        Predicate, Ref, RefOrLiteral, Registry, RuleSpec, SpecError, TraceOutcome, args, di_type,
+        parse_rule_set_json,
     },
     prelude::*,
 };
@@ -802,3 +803,197 @@ fn registry_metadata_lists_operations() {
 
 #[allow(dead_code)]
 fn _spec_error_type(_: SpecError) {}
+
+#[test]
+fn rejects_duplicate_json_keys_and_escaped_duplicates() {
+    let dup = r#"{"v":1,"id":"a","on":"e","priority":1,"priority":9,"when":{"op":"test.always"},"then":[{"op":"test.mark","name":"x"}]}"#;
+    let err = RuleSpec::from_json_str(dup).expect_err("duplicate priority must fail");
+    assert!(err.message.contains("duplicate"), "unexpected: {err}");
+
+    let esc_dup = r#"{"v":1,"id":"a","on":"e","when":{"op":"test.always","a":1,"\u0061":2},"then":[{"op":"test.mark","name":"x"}]}"#;
+    let err = RuleSpec::from_json_str(esc_dup).expect_err("escaped duplicate key must fail");
+    assert!(err.message.contains("duplicate"), "unexpected: {err}");
+
+    let set_dup = r#"[{"v":1,"id":"a","on":"e","when":{"op":"test.always"},"then":[{"op":"test.mark","name":"x"}]},{"v":1,"id":"a","on":"e","when":{"op":"test.always"},"then":[{"op":"test.mark","name":"y"}]}]"#;
+    let err = parse_rule_set_json(set_dup).expect_err("duplicate rule id must fail");
+    assert_eq!(err.path, "rules[1].id");
+}
+
+#[test]
+fn rejects_unknown_sibling_fields_on_group_and_not_nodes() {
+    for raw in [
+        r#"{"v":1,"id":"r","on":"e","when":{"all":[{"op":"test.always"}],"extra":1},"then":[{"op":"test.mark","name":"x"}]}"#,
+        r#"{"v":1,"id":"r","on":"e","when":{"any":[{"op":"test.always"}],"extra":true},"then":[{"op":"test.mark","name":"x"}]}"#,
+        r#"{"v":1,"id":"r","on":"e","when":{"not":{"op":"test.always"},"extra":null},"then":[{"op":"test.mark","name":"x"}]}"#,
+    ] {
+        let err = RuleSpec::from_json_str(raw).expect_err("extra sibling field must fail");
+        assert!(err.path.ends_with(".extra"), "unexpected path: {err}");
+    }
+}
+
+#[test]
+fn rejects_excessive_json_nesting_and_programmatic_invalid_spec() {
+    let deep = format!(
+        r#"{{"v":1,"id":"r","on":"e","when":{{"op":"test.always","a":{}{}}},"then":[{{"op":"test.mark","name":"x"}}]}}"#,
+        "[".repeat(50),
+        "]".repeat(50)
+    );
+    assert!(RuleSpec::from_json_str(&deep).is_err());
+
+    let registry = abc_registry();
+    let bad = RuleSpec {
+        v: 1,
+        id: "empty".into(),
+        on: "e".into(),
+        priority: 1,
+        flow: Flow::Continue,
+        when: Condition::All(vec![]),
+        then: vec![],
+    };
+    assert!(registry.compile_rule(&bad).is_err());
+}
+
+#[test]
+fn check_refs_recurses_objects_allows_literal_dollar_and_escapes() {
+    let mut registry: Registry<String, String> = Registry::new();
+    registry
+        .predicate_fn(
+            "pred",
+            FactoryMeta::new("p").allows_ref("meta"),
+            |_args, _ctx| Ok(Arc::new(|_| Ok(true))),
+        )
+        .unwrap();
+    registry
+        .action_fn("reply", FactoryMeta::new("literal reply"), |args, ctx| {
+            let text = args::string(args, ctx, "text")?;
+            Ok(Arc::new(move |_| Ok(text.clone())))
+        })
+        .unwrap();
+
+    // Literal `$USD` in non-ref field is allowed.
+    let ok = RuleSpec::from_json_str(
+        r#"{"v":1,"id":"r","on":"e","when":{"op":"pred","meta":{"nested":"$$user ok $topic"}},"then":[{"op":"reply","text":"Price in $USD"}]}"#,
+    )
+    .unwrap();
+    assert!(registry.compile_rule(&ok).is_ok());
+
+    // Unknown `$bad` inside nested object of ref-enabled field is rejected with exact path.
+    let bad = RuleSpec::from_json_str(
+        r#"{"v":1,"id":"r","on":"e","when":{"op":"pred","meta":{"arr":[{"k":"$bad"}]}},"then":[{"op":"reply","text":"ok"}]}"#,
+    )
+    .unwrap();
+    let err = registry.compile_rule(&bad).err().expect("nested $bad must fail");
+    assert_eq!(err.path, "when.meta.arr[0].k");
+
+    // Escaped template resolves `$$user` to literal `$user`.
+    let resolved = args::ref_or_literal("cost=$$user id=$user")
+        .resolve::<String>(|r| Ok(format!("<{}>", r.name())))
+        .unwrap();
+    assert_eq!(resolved, "cost=$user id=<user>");
+}
+
+#[tokio::test]
+async fn trace_emits_not_recursive_skips_short_circuit_and_action_index() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&calls);
+
+    let mut registry: Registry<String, String> = Registry::new();
+    registry
+        .predicate_fn("is_false", FactoryMeta::new("false"), |_a, _c| {
+            Ok(Arc::new(|_| Ok(false)))
+        })
+        .unwrap();
+    registry
+        .predicate_fn("is_true", FactoryMeta::new("true"), |_a, _c| {
+            Ok(Arc::new(|_| Ok(true)))
+        })
+        .unwrap();
+    registry
+        .predicate_fn("counted", FactoryMeta::new("counted"), move |_a, _c| {
+            let c = Arc::clone(&calls_ref);
+            Ok(Arc::new(move |_| {
+                c.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            }))
+        })
+        .unwrap();
+    registry
+        .action_fn("ok", FactoryMeta::new("ok"), |_a, _c| {
+            Ok(Arc::new(|_| Ok("ok".to_owned())))
+        })
+        .unwrap();
+    registry
+        .action_fn("boom", FactoryMeta::new("boom"), |_a, _c| {
+            Ok(Arc::new(|_| {
+                Err(EvalError {
+                    path: String::new(),
+                    kind: EvalErrorKind::Action(0, "boom".to_owned()),
+                })
+            }))
+        })
+        .unwrap();
+
+    // Verify `all` short-circuits nested skipped leaves and records reason.
+    let spec = RuleSpec::from_json_str(
+        r#"{"v":1,"id":"sc","on":"e","when":{"all":[{"op":"is_false"},{"any":[{"op":"counted"},{"not":{"op":"counted"}}]}]},"then":[{"op":"ok"}]}"#,
+    )
+    .unwrap();
+    let set = registry.compile_set(vec![spec]).unwrap();
+    assert!(matches!(set.rules()[0].handler().sig(), HandlerSignature::Other { continues: false, .. }));
+    let report = set
+        .execute("e", dptree::deps![], |_p, _r| async { Ok::<(), CommitError<String>>(()) })
+        .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "short-circuited branch must not run");
+    let skipped: Vec<_> = report.outcomes[0]
+        .trace
+        .iter()
+        .filter(|e| e.outcome == TraceOutcome::Skipped)
+        .collect();
+    assert_eq!(skipped.len(), 2, "both nested leaves must be recorded as skipped");
+    assert!(skipped.iter().all(|e| e.op.as_deref() == Some("counted") && e.reason.is_some()));
+
+    // Verify `not` emits its own negated entry.
+    let not_spec = RuleSpec::from_json_str(
+        r#"{"v":1,"id":"n","on":"e","when":{"not":{"op":"is_true"}},"then":[{"op":"ok"}]}"#,
+    )
+    .unwrap();
+    let set = registry.compile_set(vec![not_spec]).unwrap();
+    let report = set
+        .execute("e", dptree::deps![], |_p, _r| async { Ok::<(), CommitError<String>>(()) })
+        .await;
+    assert!(report.outcomes[0].trace.iter().any(|e| e.path == "when" && e.outcome == TraceOutcome::Miss && e.reason.is_some()));
+
+    // Verify second failing action (`then[1]`) reports Action(1, _).
+    let act_spec = RuleSpec::from_json_str(
+        r#"{"v":1,"id":"a","on":"e","when":{"op":"is_true"},"then":[{"op":"ok"},{"op":"boom"}]}"#,
+    )
+    .unwrap();
+    let set = registry.compile_set(vec![act_spec]).unwrap();
+    let report = set
+        .execute("e", dptree::deps![], |_p, _r| async { Ok::<(), CommitError<String>>(()) })
+        .await;
+    match &report.outcomes[0].status {
+        OutcomeStatus::Error(err) => {
+            assert_eq!(err.path, "then[1]");
+            assert!(matches!(err.kind, EvalErrorKind::Action(1, ref m) if m == "boom"));
+        }
+        other => panic!("expected action error, got {other:?}"),
+    }
+}
+
+#[test]
+fn try_type_check_missing_is_sorted_by_label() {
+    #[derive(Clone)]
+    struct Zeta;
+    #[derive(Clone)]
+    struct Alpha;
+    let h: dptree::Handler<'static, ()> =
+        dptree::entry().filter(|_: Zeta| true).endpoint(|_: Alpha| async {});
+    let err = dptree::try_type_check(h.sig(), &dptree::deps![], &[])
+        .expect_err("must report missing deps");
+    let names: Vec<&str> = err.missing.iter().map(|t| t.name).collect();
+    let mut sorted = names.clone();
+    sorted.sort();
+    assert_eq!(names, sorted);
+}

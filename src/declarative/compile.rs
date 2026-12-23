@@ -3,8 +3,8 @@
 //! Factories validate their arguments at publication time and capture
 //! ready values; nothing in the hot path re-parses JSON, recompiles
 //! patterns, or looks factories up by name. Condition trees compile to
-//! per-node closures behind [`super::Handler`]s built with
-//! `from_fn_with_flow` — never through `branch`, whose terminal
+//! per-node closures behind [`crate::Handler`]s built with
+//! `from_fn_with_description` — never through `branch`, whose terminal
 //! continuation would turn a nested error into a route abort (`not(error)`
 //! must stay an error). Predicate evaluation never mutates the
 //! environment; projection-local bindings keep their usual rollback
@@ -164,8 +164,14 @@ pub mod args {
         Ok(())
     }
 
-    /// Rejects `$references` in fields the factory did not declare via
-    /// [`FactoryMeta::allows_ref`], and unknown `$names` anywhere.
+    /// Validates `$references` inside argument values. Recurses into
+    /// arrays and nested objects with exact paths (`field[0].nested`).
+    /// `$$` escapes a literal `$`. Inside fields declared via
+    /// [`FactoryMeta::allows_ref`], every unescaped `$name` must be a
+    /// known [`Ref`]. Inside non-ref fields, known [`Ref`] names (such
+    /// as `$user`) are rejected so accidental references cannot slip
+    /// through as literals, while non-ref text like `"$USD"` is left
+    /// alone.
     pub fn check_refs(
         args: &Map<String, Value>,
         ctx: &PublishCtx,
@@ -173,55 +179,68 @@ pub mod args {
     ) -> Result<(), SpecError> {
         fn scan_string(
             ctx: &PublishCtx,
-            meta: &FactoryMeta,
-            field: &str,
+            path: &str,
+            allows_ref: bool,
             text: &str,
         ) -> Result<(), SpecError> {
-            // Every `$name` occurrence (whole value or embedded template
-            // segment like `faq/$topic`) must be a known reference, and
-            // the field must declare reference support.
             let bytes = text.as_bytes();
             let mut i = 0;
             while i + 1 < bytes.len() {
-                if bytes[i] == b'$' && bytes[i + 1].is_ascii_alphabetic() {
-                    let mut j = i + 1;
-                    while j < bytes.len()
-                        && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
-                    {
-                        j += 1;
+                if bytes[i] == b'$' {
+                    if bytes[i + 1] == b'$' {
+                        i += 2;
+                        continue;
                     }
-                    let reference = &text[i..j];
-                    if Ref::parse(reference).is_none() {
-                        return Err(
-                            ctx.err(field, format!("unknown reference `{reference}`"))
-                        );
+                    if bytes[i + 1].is_ascii_alphabetic() {
+                        let mut j = i + 1;
+                        while j < bytes.len()
+                            && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
+                        {
+                            j += 1;
+                        }
+                        let reference = &text[i..j];
+                        match (Ref::parse(reference), allows_ref) {
+                            (None, true) => {
+                                return Err(ctx.err(
+                                    path,
+                                    format!("unknown reference `{reference}`"),
+                                ));
+                            }
+                            (Some(_), false) => {
+                                return Err(ctx.err(
+                                    path,
+                                    format!(
+                                        "reference `{reference}` is not allowed in this argument"
+                                    ),
+                                ));
+                            }
+                            _ => {}
+                        }
+                        i = j;
+                        continue;
                     }
-                    if !meta.ref_fields.iter().any(|f| f == field) {
-                        return Err(ctx.err(
-                            field,
-                            format!(
-                                "reference `{reference}` is not allowed in this argument"
-                            ),
-                        ));
-                    }
-                    i = j;
-                } else {
-                    i += 1;
                 }
+                i += 1;
             }
             Ok(())
         }
         fn scan(
             ctx: &PublishCtx,
-            meta: &FactoryMeta,
-            field: &str,
+            path: &str,
+            allows_ref: bool,
             value: &Value,
         ) -> Result<(), SpecError> {
             match value {
-                Value::String(s) => scan_string(ctx, meta, field, s),
+                Value::String(s) => scan_string(ctx, path, allows_ref, s),
                 Value::Array(items) => {
-                    for item in items {
-                        scan(ctx, meta, field, item)?;
+                    for (index, item) in items.iter().enumerate() {
+                        scan(ctx, &format!("{path}[{index}]"), allows_ref, item)?;
+                    }
+                    Ok(())
+                }
+                Value::Object(map) => {
+                    for (key, item) in map {
+                        scan(ctx, &format!("{path}.{key}"), allows_ref, item)?;
                     }
                     Ok(())
                 }
@@ -229,7 +248,8 @@ pub mod args {
             }
         }
         for (field, arg) in args {
-            scan(ctx, meta, field, arg)?;
+            let allows_ref = meta.ref_fields.iter().any(|f| f == field);
+            scan(ctx, field, allows_ref, arg)?;
         }
         Ok(())
     }
@@ -332,38 +352,31 @@ impl RefOrLiteral {
                 let bytes = template.as_bytes();
                 let mut i = 0;
                 while i < bytes.len() {
-                    if bytes[i] == b'$'
-                        && i + 1 < bytes.len()
-                        && bytes[i + 1].is_ascii_alphabetic()
-                    {
-                        let mut j = i + 1;
-                        while j < bytes.len()
-                            && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
-                        {
-                            j += 1;
+                    if bytes[i] == b'$' && i + 1 < bytes.len() {
+                        if bytes[i + 1] == b'$' {
+                            out.push('$');
+                            i += 2;
+                            continue;
                         }
-                        // Validated at publication; an unparseable name
-                        // here can only come from direct construction.
-                        if let Some(reference) = Ref::parse(&template[i..j]) {
-                            out.push_str(&resolve_ref(&reference)?);
-                        } else {
-                            out.push_str(&template[i..j]);
+                        if bytes[i + 1].is_ascii_alphabetic() {
+                            let mut j = i + 1;
+                            while j < bytes.len()
+                                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
+                            {
+                                j += 1;
+                            }
+                            if let Some(reference) = Ref::parse(&template[i..j]) {
+                                out.push_str(&resolve_ref(&reference)?);
+                            } else {
+                                out.push_str(&template[i..j]);
+                            }
+                            i = j;
+                            continue;
                         }
-                        i = j;
-                    } else {
-                        let first = bytes[i];
-                        let ch_len = if first < 0x80 {
-                            1
-                        } else if first >= 0xF0 {
-                            4
-                        } else if first >= 0xE0 {
-                            3
-                        } else {
-                            2
-                        };
-                        out.push_str(&template[i..i + ch_len]);
-                        i += ch_len;
                     }
+                    let ch = template[i..].chars().next().expect("valid utf-8 boundary");
+                    out.push(ch);
+                    i += ch.len_utf8();
                 }
                 Ok(out)
             }
@@ -409,8 +422,8 @@ impl<E: std::fmt::Display> std::fmt::Display for EvalError<E> {
 impl<E: std::fmt::Debug + std::fmt::Display> std::error::Error for EvalError<E> {}
 
 /// Per-node evaluation record collected when the executor installs a
-/// trace sink: node identity, outcome, and `Skipped` for branches a
-/// short-circuit never visited.
+/// trace sink: node identity, outcome, optional reason, and `Skipped`
+/// for branches a short-circuit never visited.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TraceEntry {
     /// Dotted path of the node.
@@ -419,6 +432,8 @@ pub struct TraceEntry {
     pub op: Option<String>,
     /// What happened at this node.
     pub outcome: TraceOutcome,
+    /// Optional human-readable reason (e.g. short-circuit cause).
+    pub reason: Option<String>,
 }
 
 /// Outcome of one condition node during evaluation.
@@ -538,7 +553,10 @@ where
 enum CompiledCondition<E> {
     All(Vec<(String, CompiledCondition<E>)>),
     Any(Vec<(String, CompiledCondition<E>)>),
-    Not(Box<CompiledCondition<E>>),
+    Not {
+        path: String,
+        child: Box<CompiledCondition<E>>,
+    },
     Leaf {
         path: String,
         op: String,
@@ -569,6 +587,7 @@ impl<E> CompiledCondition<E> {
                             Ok(false) => TraceOutcome::Miss,
                             Err(_) => TraceOutcome::Error,
                         },
+                        reason: None,
                     });
                 }
                 result
@@ -581,11 +600,11 @@ impl<E> CompiledCondition<E> {
                     } {
                         Ok(true) => {}
                         Ok(false) => {
-                            skip_rest(&mut trace, children, index + 1);
+                            skip_rest(&mut trace, children, index + 1, "all short-circuited on false");
                             return Ok(false);
                         }
                         Err(error) => {
-                            skip_rest(&mut trace, children, index + 1);
+                            skip_rest(&mut trace, children, index + 1, "all short-circuited on error");
                             return Err(error);
                         }
                     }
@@ -599,40 +618,71 @@ impl<E> CompiledCondition<E> {
                         None => child.eval(deps, None),
                     } {
                         Ok(true) => {
-                            skip_rest(&mut trace, children, index + 1);
+                            skip_rest(&mut trace, children, index + 1, "any short-circuited on true");
                             return Ok(true);
                         }
                         Ok(false) => {}
                         Err(error) => {
-                            skip_rest(&mut trace, children, index + 1);
+                            skip_rest(&mut trace, children, index + 1, "any short-circuited on error");
                             return Err(error);
                         }
                     }
                 }
                 Ok(false)
             }
-            CompiledCondition::Not(child) => child.eval(deps, trace).map(|matched| !matched),
+            CompiledCondition::Not { path, child } => {
+                let result = match trace.as_mut() {
+                    Some(entries) => child.eval(deps, Some(entries)),
+                    None => child.eval(deps, None),
+                }
+                .map(|matched| !matched);
+                if let Some(entries) = trace.as_mut() {
+                    entries.push(TraceEntry {
+                        path: path.clone(),
+                        op: None,
+                        outcome: match &result {
+                            Ok(true) => TraceOutcome::Pass,
+                            Ok(false) => TraceOutcome::Miss,
+                            Err(_) => TraceOutcome::Error,
+                        },
+                        reason: Some("negated child result".to_owned()),
+                    });
+                }
+                result
+            }
         }
     }
 }
 
-/// Records `Skipped` for every child from `from` onwards (short-circuit).
+/// Records `Skipped` for every leaf node under `children[from..]` (recursive).
+fn skip_node<E>(entries: &mut Vec<TraceEntry>, node: &CompiledCondition<E>, reason: &str) {
+    match node {
+        CompiledCondition::Leaf { path, op, .. } => {
+            entries.push(TraceEntry {
+                path: path.clone(),
+                op: Some(op.clone()),
+                outcome: TraceOutcome::Skipped,
+                reason: Some(reason.to_owned()),
+            });
+        }
+        CompiledCondition::All(children) | CompiledCondition::Any(children) => {
+            for (_p, child) in children {
+                skip_node(entries, child, reason);
+            }
+        }
+        CompiledCondition::Not { child, .. } => skip_node(entries, child, reason),
+    }
+}
+
 fn skip_rest<E>(
     trace: &mut Option<&mut Vec<TraceEntry>>,
     children: &[(String, CompiledCondition<E>)],
     from: usize,
+    reason: &str,
 ) {
     let Some(entries) = trace.as_deref_mut() else { return };
-    for (path, node) in children.iter().skip(from) {
-        let (leaf_path, op) = match node {
-            CompiledCondition::Leaf { path, op, .. } => (path.clone(), Some(op.clone())),
-            _ => (path.clone(), None),
-        };
-        entries.push(TraceEntry {
-            path: leaf_path,
-            op,
-            outcome: TraceOutcome::Skipped,
-        });
+    for (_path, node) in children.iter().skip(from) {
+        skip_node(entries, node, reason);
     }
 }
 
@@ -861,18 +911,19 @@ impl<A: 'static, E: 'static> Registry<A, E> {
                 Ok(CompiledCondition::Any(compiled))
             }
             Condition::Not(child) => {
+                let not_path = format!("{path}.not");
                 let child_ctx = PublishCtx {
                     rule_id: ctx.rule_id.clone(),
-                    path: format!("{path}.not"),
+                    path: not_path.clone(),
                     op: ctx.op.clone(),
                 };
                 let node = self.compile_condition(
                     child,
                     &child_ctx,
-                    &format!("{path}.not"),
+                    &not_path,
                     requirements,
                 )?;
-                Ok(CompiledCondition::Not(Box::new(node)))
+                Ok(CompiledCondition::Not { path: path.to_owned(), child: Box::new(node) })
             }
             Condition::Op(call) => {
                 let leaf_ctx = PublishCtx {
@@ -900,7 +951,9 @@ impl<A: 'static, E: 'static> Registry<A, E> {
     }
 
     /// Compiles one validated rule into a reusable handler.
+    #[track_caller]
     pub fn compile_rule(&self, spec: &RuleSpec) -> Result<CompiledRule<A, E>, SpecError> {
+        super::spec::validate_spec(spec)?;
         let mut requirements: BTreeSet<Type> = BTreeSet::new();
         let root_ctx = PublishCtx {
             rule_id: spec.id.clone(),
@@ -943,7 +996,7 @@ impl<A: 'static, E: 'static> Registry<A, E> {
                 obligations,
                 guaranteed_outcomes: BTreeSet::new(),
                 conditional_outcomes: BTreeSet::new(),
-                continues: true,
+                continues: false,
             };
             from_fn_with_description::<_, _, Result<Vec<A>, EvalError<E>>, Unspecified>(
                 Unspecified::user_defined(),
@@ -953,7 +1006,9 @@ impl<A: 'static, E: 'static> Registry<A, E> {
                     async move {
                         let sink = deps.try_get::<TraceSink>().map(|sink| sink.0.clone());
                         let matched = {
-                            let mut guard = sink.as_ref().map(|sink| sink.lock().expect("trace sink poisoned"));
+                            let mut guard = sink
+                                .as_ref()
+                                .map(|sink| sink.lock().unwrap_or_else(|e| e.into_inner()));
                             match guard.as_mut() {
                                 Some(entries) => condition.eval(&deps, Some(entries)),
                                 None => condition.eval(&deps, None),
@@ -970,7 +1025,9 @@ impl<A: 'static, E: 'static> Registry<A, E> {
                                             if error.path.is_empty() {
                                                 error.path = compiled.path.clone();
                                             }
-                                            let _ = index;
+                                            if let EvalErrorKind::Action(_, inner) = error.kind {
+                                                error.kind = EvalErrorKind::Action(index, inner);
+                                            }
                                             return std::ops::ControlFlow::Break(Err(error));
                                         }
                                     }

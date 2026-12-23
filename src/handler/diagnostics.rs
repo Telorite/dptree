@@ -62,11 +62,17 @@ fn print_types<'a>(
 /// // Panics with a proper message.
 /// dptree::type_check(handler.sig(), &dptree::deps![A /* Missing `B` */], &[]);
 /// ```
+pub fn type_check(sig: &HandlerSignature, container: &DependencyMap, assumptions: &[Type]) {
+    if let Err(error) = try_type_check(sig, container, assumptions) {
+        panic!("{}", error.message);
+    }
+}
+
 /// Failure of [`try_type_check`]: the declared obligations that neither the
 /// container nor the assumptions provide.
 #[derive(Clone, Debug)]
 pub struct TypeCheckError {
-    /// Types required by the handler but not provided.
+    /// Types required by the handler but not provided, sorted by label.
     pub missing: Vec<Type>,
     message: String,
 }
@@ -105,9 +111,10 @@ pub fn try_type_check(
 
         let provided_sorted = by_label(provided.iter());
         let required_sorted = by_label(obligations.keys());
-        let collisions = required_sorted
+        let missing_sorted =
+            by_label(obligations.keys().filter(|ty| !available(ty)));
+        let collisions = missing_sorted
             .iter()
-            .filter(|ty| !available(ty))
             .flat_map(|ty| {
                 provided_sorted
                     .iter()
@@ -123,11 +130,10 @@ pub fn try_type_check(
             .collect::<String>();
         let required = print_types(required_sorted.iter().copied(), |ty| format!("`{}`", ty.name));
         let provided = print_types(provided_sorted.iter().copied(), |ty| format!("`{}`", ty.name));
-        let missing_types: Vec<Type> =
-            obligations.keys().filter(|ty| !available(ty)).copied().collect();
-        let missing = print_types(by_label(obligations.keys().filter(|ty| !available(ty))), |ty| {
+        let missing = print_types(missing_sorted.iter().copied(), |ty| {
             format!("`{}` from {}", ty.name, obligations[ty])
         });
+        let missing_types: Vec<Type> = missing_sorted.into_iter().copied().collect();
         return Err(TypeCheckError {
             missing: missing_types,
             message: format!(
@@ -137,10 +143,4 @@ pub fn try_type_check(
         });
     }
     Ok(())
-}
-
-pub fn type_check(sig: &HandlerSignature, container: &DependencyMap, assumptions: &[Type]) {
-    if let Err(error) = try_type_check(sig, container, assumptions) {
-        panic!("{}", error.message);
-    }
 }

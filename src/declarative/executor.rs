@@ -136,7 +136,10 @@ impl<A: 'static, E: 'static> RuleSet<A, E> {
 }
 
 fn take_trace(sink: &Arc<Mutex<Vec<TraceEntry>>>) -> Vec<TraceEntry> {
-    sink.lock().expect("trace sink poisoned").drain(..).collect()
+    sink.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain(..)
+        .collect()
 }
 
 /// How a commit callback may refuse a plan.
