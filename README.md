@@ -14,20 +14,20 @@ package are different Cargo sources.
 
 ## Getting started
 
-dptree 0.6.0 requires Rust 1.85+ (edition 2024) and has no normal Cargo
-dependencies with default features. To use the Telorite registry package and keep the existing
-import:
+dptree 0.6.1 requires Rust 1.85+ (edition 2024) and has no normal Cargo
+dependencies with default features. To use the Telorite registry package
+and keep the existing import:
 
 ```toml
 [dependencies]
-dptree = { package = "telorite-dptree", version = "0.6.0" }
+dptree = { package = "telorite-dptree", version = "0.6.1" }
 ```
 
 For Git-based distribution instead, use the immutable release tag:
 
 ```toml
 [dependencies]
-dptree = { git = "https://github.com/Telorite/dptree.git", tag = "v0.6.0" }
+dptree = { git = "https://github.com/Telorite/dptree.git", tag = "v0.6.1" }
 # Optional: features = ["tagged-dependencies"]
 ```
 
@@ -129,20 +129,19 @@ mock.dispatch().await;
 // The graph alone does not discover Telegram command names or authorize a route.
 ```
 
-For local evaluation of 0.6.1 before publication, update all exact consumer
-version requirements to 0.6.1 and use a single local override for
-**all** registry-identity dptree edges. A path patch cannot satisfy a
-consumer pinned to `=0.6.0`. After publication the patch is unnecessary.
-Enable the feature via the direct dev dependency; do not mix a Git Telorite
+Enable the feature through a direct dev dependency. Keep the same registry
+package identity and version across every consumer; a consumer still pinned
+to `=0.6.0` must update to use diagnostics in 0.6.1. Do not mix a Git Telorite
 core with another registry core just to enable the graph:
 
 ```toml
 [dev-dependencies]
 dptree = { package = "telorite-dptree", version = "=0.6.1", features = ["diagnostics"] }
 
-[patch.crates-io]
-telorite-dptree = { path = "../dptree" }
 ```
+
+For testing a local dptree checkout, a single workspace-level registry patch
+may be used if the checkout version satisfies every dependent requirement.
 
 Only `diagnostics`-enabled builds carry graph metadata; the default build
 has no graph allocation, API, or dispatch instrumentation.
