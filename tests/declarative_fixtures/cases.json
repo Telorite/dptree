@@ -1,0 +1,14 @@
+[
+  {"rule":"social","input":{"text":" Пожать руку ","replyUser":"2"},"want":[["interaction","1","пожать руку","2"]]},
+  {"rule":"social","input":{"text":"похвалить","replyUser":"1"},"want":[]},
+  {"rule":"social","input":{"text":"похвалить"},"want":[]},
+  {"rule":"social","input":{"kind":"edit","text":"похвалить","replyUser":"2"},"want":[]},
+  {"rule":"support","input":{"text":"п р и! В3ет"},"want":[["reply","Поддержка → @example_help"]]},
+  {"rule":"support","input":{"text":null},"want":[]},
+  {"rule":"support","input":{"text":"Добрый вечер"},"want":[]},
+  {"rule":"faq","input":{"text":"ЦЕНЫ?"},"want":[["put","faq/7",160],["reply","Тарифы в закрепе"]]},
+  {"rule":"faq","input":{"text":"цены","at":159},"want":[]},
+  {"rule":"faq","input":{"text":"тарифы","at":160},"want":[["put","faq/7",220],["reply","Тарифы в закрепе"]]},
+  {"rule":"faq","input":{"text":"цены","topic":"8","at":161},"want":[]},
+  {"rule":"faq","input":{"text":"цены","chat":"B","at":162},"want":[["put","faq/7",222],["reply","Тарифы в закрепе"]]}
+]

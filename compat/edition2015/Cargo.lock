@@ -3,12 +3,12 @@
 version = 4
 
 [[package]]
-name = "telorite-dptree"
-version = "0.6.0"
-
-[[package]]
 name = "dptree-edition2015-consumer"
 version = "0.0.0"
 dependencies = [
  "telorite-dptree",
 ]
+
+[[package]]
+name = "telorite-dptree"
+version = "0.6.1"

@@ -33,6 +33,8 @@ where
             }
         },
         SignatureFlow::primitive(F::obligations(), PrimitiveKind::Endpoint),
+        #[cfg(feature = "diagnostics")]
+        super::handler_graph::GraphNodeKind::Endpoint,
     )
 }
 

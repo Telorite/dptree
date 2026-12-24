@@ -5,11 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.6.0 — GitHub source release
+## 0.6.1
+
+Adds the opt-in `hot-reload` feature: `Handler::reloadable` splits a
+prepared handler into a stable route and a `ReloadHandle` that atomically
+publishes replacement generations. Each route entry executes one snapshot
+with the caller's original continuation, so `chain`/`branch` semantics are
+preserved; in-flight calls finish on their entry generation. Candidates
+must match the route's signature (ignoring diagnostic source locations)
+and description, and must not exceed its depth. Incompatible candidates
+are rejected without touching the installed handler. Disabling the feature
+omits the reload API and its optional dependency.
+
+Adds optional `diagnostics` structural handler graph snapshots and static
+labels, with a stable opaque reloadable boundary when used together with
+`hot-reload`. Adds optional `declarative` validated JSON rules, compiled
+predicate/action factories, and sequential multi-match execution. The
+default dependency tree remains unchanged.
+
+Adds the fallible `try_type_check` API and `TypeCheckError` to validate
+declared dependency obligations without panicking. The existing
+`type_check` remains the panicking convenience API.
+
+## 0.6.0
 
 The first stable 0.6 release of this fork. It includes the rc.1 and rc.2
 runtime changes below and the subsequent source-linked verification work
-for reachability/effects and InterestSet. It is not a crates.io release.
+for reachability/effects and InterestSet. Initially released as a GitHub
+source tag, then published to crates.io as `telorite-dptree` 0.6.0.
 The proof scope does not include arbitrary handlers, the full async
 dispatcher, stack usage, or Workers execution.
 
