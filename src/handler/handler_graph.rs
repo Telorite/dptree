@@ -23,6 +23,9 @@ pub enum GraphNodeKind {
     Inspect,
     Guard,
     Projection,
+    /// Stable reloadable boundary; its active generation is intentionally
+    /// opaque.
+    Reloadable,
     /// Custom `from_fn` (including custom descriptions).
     Opaque,
 }

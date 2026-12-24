@@ -5,7 +5,7 @@
 **Asynchronous dispatch and typed dependency injection for Rust.** Chains
 and branches select a route; they do not broadcast an event to every handler.
 
-[Telorite](https://github.com/Telorite) · [CI](https://github.com/Mar2ianen/dptree/actions/workflows/rust.yml) · [Verification](docs/verification.md) · [MIT](LICENSE)
+[Telorite](https://github.com/Telorite) · [CI](https://github.com/Telorite/dptree/actions/workflows/rust.yml) · [Verification](docs/verification.md) · [MIT](LICENSE)
 
 This is the Telorite-maintained fork of [upstream dptree](https://github.com/teloxide/dptree).
 The upstream crates.io package is separate. Use the same package source
@@ -15,7 +15,7 @@ package are different Cargo sources.
 ## Getting started
 
 dptree 0.6.0 requires Rust 1.85+ (edition 2024) and has no normal Cargo
-dependencies. To use the Telorite registry package and keep the existing
+dependencies with default features. To use the Telorite registry package and keep the existing
 import:
 
 ```toml
@@ -107,7 +107,10 @@ but each occurrence gets its own ID. Static labels added with
 Signature type names are diagnostic strings, not identity. Custom handlers,
 predicate/projection bodies and context factories are opaque. The API
 returns no input values, type IDs or source locations and does not
-automatically instrument or log a handler.
+automatically instrument or log a handler. When combined with `hot-reload`,
+the route reports a stable opaque `Reloadable` boundary, not the initial
+or latest generation. The caller can explicitly inspect a generation via
+`handle.load().handler_graph()`; that snapshot is not a dispatch trace.
 
 ```sh
 cargo run --locked --features diagnostics --example handler_graph
@@ -126,14 +129,16 @@ mock.dispatch().await;
 // The graph alone does not discover Telegram command names or authorize a route.
 ```
 
-Before a registry release of this feature, use one local override in the
-consumer workspace for **all** its registry-identity dptree edges and enable
-the feature via the direct dev dependency. Do not mix a Git Telorite core
-with another registry core just to enable the graph:
+For local evaluation of 0.6.1 before publication, update all exact consumer
+version requirements to 0.6.1 and use a single local override for
+**all** registry-identity dptree edges. A path patch cannot satisfy a
+consumer pinned to `=0.6.0`. After publication the patch is unnecessary.
+Enable the feature via the direct dev dependency; do not mix a Git Telorite
+core with another registry core just to enable the graph:
 
 ```toml
 [dev-dependencies]
-dptree = { package = "telorite-dptree", version = "=0.6.0", features = ["diagnostics"] }
+dptree = { package = "telorite-dptree", version = "=0.6.1", features = ["diagnostics"] }
 
 [patch.crates-io]
 telorite-dptree = { path = "../dptree" }

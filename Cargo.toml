@@ -1,6 +1,6 @@
 [package]
 name = "telorite-dptree"
-version = "0.6.0"
+version = "0.6.1"
 publish = ["crates-io"]
 authors = ["p0lunin <dmytro.polunin@gmail.com>", "hirrolot <hirrolot@gmail.com>"]
 edition = "2024"
@@ -20,12 +20,19 @@ name = "dptree"
 [features]
 diagnostics = []
 tagged-dependencies = []
+hot-reload = ["dep:arc-swap"]
+declarative = ["dep:serde_json"]
+
+[dependencies]
+arc-swap = { version = "1", optional = true }
+serde_json = { version = "1", optional = true }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt", "macros", "sync"] }
+tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
 maplit = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread"] }
 proptest = "1.6"
 futures = { version = "0.3", default-features = false, features = ["executor"] }
 

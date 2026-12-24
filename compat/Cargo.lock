@@ -111,10 +111,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "telorite-dptree"
-version = "0.6.0"
-
-[[package]]
 name = "dptree"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -128,10 +124,10 @@ dependencies = [
 name = "dptree-compat"
 version = "0.0.0"
 dependencies = [
- "dptree 0.5.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "telorite-dptree",
+ "dptree",
  "futures",
  "proptest",
+ "telorite-dptree",
 ]
 
 [[package]]
@@ -466,6 +462,10 @@ dependencies = [
  "quote",
  "unicode-ident",
 ]
+
+[[package]]
+name = "telorite-dptree"
+version = "0.6.1"
 
 [[package]]
 name = "tempfile"

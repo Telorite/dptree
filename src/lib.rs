@@ -1,15 +1,15 @@
 //! Runtime-agnostic asynchronous event dispatch using a continuation-passing
 //! [chain (tree) of responsibility] and type-keyed dependency injection.
 //!
-//! The fork has no normal Cargo dependencies. Dispatch selects a route; it is
-//! not a broadcast or subscription API. Built-in projections scope their DI
-//! bindings and restore the original environment on fallthrough. Validate
-//! declared dependencies with [`type_check`] before execution; custom handlers
-//! must honor their declared contracts.
+//! With default features the fork has no normal Cargo dependencies. Dispatch
+//! selects a route; it is not a broadcast or subscription API. Built-in
+//! projections scope their DI bindings and restore the original environment on
+//! fallthrough. Validate declared dependencies with [`type_check`] before
+//! execution; custom handlers must honor their declared contracts.
 //!
 //! The optional `tagged-dependencies` feature distinguishes roles of the same
-//! value type. [`Handler::with_poll_context`] provides poll-scoped instrumentation
-//! without selecting an executor or telemetry backend.
+//! value type. [`Handler::with_poll_context`] provides poll-scoped
+//! instrumentation without selecting an executor or telemetry backend.
 //!
 //! [[`examples/web_server.rs`](https://github.com/Telorite/dptree/blob/v0.6.0/examples/web_server.rs)]
 //! ```rust
@@ -69,6 +69,8 @@
 
 mod handler;
 
+#[cfg(feature = "declarative")]
+pub mod declarative;
 pub mod di;
 pub mod prelude;
 pub mod send;

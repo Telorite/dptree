@@ -5,9 +5,11 @@ use crate::{
     send::{BoxFuture, MaybeSend, MaybeSync},
 };
 
-use super::signature::{HandlerSignature, SignatureFlow};
 #[cfg(feature = "diagnostics")]
 use super::handler_graph::{GraphNodeKind, HandlerGraph, Node};
+#[cfg(feature = "hot-reload")]
+use super::reload::ReloadHandle;
+use super::signature::{HandlerSignature, SignatureFlow};
 use std::{future::Future, ops::ControlFlow, sync::Arc};
 
 /// A composable asynchronous handler with a declared dependency signature.
@@ -35,15 +37,15 @@ use std::{future::Future, ops::ControlFlow, sync::Arc};
 /// Dispatch polling and dropping recurse once per composition level, so an
 /// unbounded chain/branch tree eventually overflows the stack and aborts
 /// the process instead of failing recoverably. Built-in composition
-/// therefore enforces [`MAX_HANDLER_DEPTH`]: `chain`, `branch`, and
-/// `with_poll_context` panic at construction time (catchable with
-/// `catch_unwind`, like the existing dead-code panic) when the composed
-/// depth would exceed the limit. Trees composed solely of built-in
-/// combinators at or below the limit dispatch and drop safely on ordinary
-/// thread stacks. A custom [`from_fn`] handler that manually nests another
-/// handler's dispatch inside itself is not counted by this limit; the
-/// custom handler owns that recursion, so the safety claim covers
-/// built-in trees only.
+/// therefore enforces [`MAX_HANDLER_DEPTH`]: `chain`, `branch`,
+/// `with_poll_context`, and `reloadable` (feature `hot-reload`) panic at
+/// construction time (catchable with `catch_unwind`, like the existing
+/// dead-code panic) when the composed depth would exceed the limit. Trees
+/// composed solely of built-in combinators at or below the limit dispatch and
+/// drop safely on ordinary thread stacks. A custom [`from_fn`] handler that
+/// manually nests another handler's dispatch inside itself is not counted by
+/// this limit; the custom handler owns that recursion, so the safety claim
+/// covers built-in trees only.
 pub struct Handler<'a, Output, Descr = description::Unspecified> {
     data: Arc<HandlerData<Descr, DynFn<'a, Output>>>,
     #[cfg(feature = "diagnostics")]
@@ -155,8 +157,9 @@ where
         let description = self.description().merge_chain(next.description());
 
         let flow = self.data.flow.chain(&next.data.flow);
-        let depth =
-            checked_composed_depth(self.data.depth.saturating_add(next.data.depth).saturating_add(1));
+        let depth = checked_composed_depth(
+            self.data.depth.saturating_add(next.data.depth).saturating_add(1),
+        );
 
         #[cfg(feature = "diagnostics")]
         let graph = Node::binary(GraphNodeKind::Chain, &self.graph, &next.graph);
@@ -224,8 +227,9 @@ where
         let required_update_kinds_set = self.description().merge_branch(next.description());
 
         let flow = self.data.flow.branch(&next.data.flow);
-        let depth =
-            checked_composed_depth(self.data.depth.saturating_add(next.data.depth).saturating_add(1));
+        let depth = checked_composed_depth(
+            self.data.depth.saturating_add(next.data.depth).saturating_add(1),
+        );
 
         #[cfg(feature = "diagnostics")]
         let graph = Node::binary(GraphNodeKind::Branch, &self.graph, &next.graph);
@@ -380,11 +384,89 @@ where
         self
     }
 
-    /// Snapshot built-in composition without executing a handler or inspecting callback bodies.
+    /// Snapshot built-in composition without executing a handler or inspecting
+    /// callback bodies.
     #[cfg(feature = "diagnostics")]
     #[must_use]
     pub fn handler_graph(&self) -> HandlerGraph {
         self.graph.snapshot(self.sig())
+    }
+    /// Composition depth of this handler tree; see [`MAX_HANDLER_DEPTH`].
+    #[cfg(feature = "hot-reload")]
+    pub(crate) fn composition_depth(&self) -> u32 {
+        self.data.depth
+    }
+}
+
+#[cfg(feature = "hot-reload")]
+impl<'a, Output, Descr> Handler<'a, Output, Descr>
+where
+    Output: 'a,
+    Descr: HandlerDescription + Clone + PartialEq,
+{
+    /// Splits this handler into a stable route and a [`ReloadHandle`] that
+    /// can atomically publish a replacement generation (feature
+    /// `hot-reload`).
+    ///
+    /// The route executes the snapshot installed at entry with the
+    /// caller's original continuation, so `chain`/`branch` composition
+    /// around the route behaves exactly as it would around `self`. Every
+    /// clone of the route shares the handle's storage. A call suspended
+    /// inside the subtree finishes on the generation it entered with.
+    ///
+    /// The route keeps `self`'s signature and description; the flow is
+    /// sealed conservatively (`may_skip`), like [`from_fn`]. Replacements
+    /// must match the signature and description and not exceed this
+    /// handler's depth; see [`ReloadHandle::replace`].
+    /// With `diagnostics`, the stable route graph describes the opaque reload
+    /// boundary and declared signature, not any installed generation.
+    /// Inspect `handle.load().handler_graph()` for an explicit snapshot of
+    /// the generation loaded at that moment.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the route's composed depth would exceed
+    /// [`MAX_HANDLER_DEPTH`] (i.e. `self` is already at the limit), like
+    /// the other built-in composition constructors.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() {
+    /// use dptree::prelude::*;
+    ///
+    /// let initial: Handler<'static, &'static str> = dptree::endpoint(|| async { "a" });
+    /// let (route, handle) = initial.reloadable();
+    ///
+    /// assert_eq!(route.dispatch(dptree::deps![]).await, ControlFlow::Break("a"));
+    /// handle.replace(dptree::endpoint(|| async { "b" })).expect("compatible swap");
+    /// assert_eq!(route.dispatch(dptree::deps![]).await, ControlFlow::Break("b"));
+    /// # }
+    /// ```
+    #[must_use]
+    #[track_caller]
+    pub fn reloadable(self) -> (Self, ReloadHandle<'a, Output, Descr>) {
+        let description = self.description().clone();
+        let flow = SignatureFlow::custom(self.sig().clone());
+        let depth = checked_composed_depth(self.data.depth.saturating_add(1));
+        #[cfg(feature = "diagnostics")]
+        let graph = Node::leaf(GraphNodeKind::Reloadable, &flow.signature);
+        let handle = ReloadHandle::new(self, depth - 1);
+        let storage = handle.storage();
+        let route = from_fn_with_flow_depth(
+            description,
+            move |event, cont| {
+                let snapshot = storage.load_full();
+                let next = (*snapshot).clone();
+                next.execute_boxed(event, cont)
+            },
+            flow,
+            depth,
+            #[cfg(feature = "diagnostics")]
+            graph,
+        );
+        (route, handle)
     }
 }
 
@@ -454,7 +536,10 @@ where
     #[cfg(feature = "diagnostics")]
     let graph = Node::leaf(kind, &flow.signature);
     from_fn_with_flow_depth(
-        description, f, flow, 1,
+        description,
+        f,
+        flow,
+        1,
         #[cfg(feature = "diagnostics")]
         graph,
     )
